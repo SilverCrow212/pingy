@@ -1,0 +1,11 @@
+[package]
+name = "pingy-core"
+description = "Pure domain core for Pingy — models, config, probing, util. No GUI, no OS-service deps."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }

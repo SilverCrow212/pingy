@@ -1,0 +1,13 @@
+# Air-gap-first (ONBOARDING §5 / rust-port-plan.md §5): builds must never
+# touch the network. All dependencies are committed under vendor/; refresh
+# with `cargo vendor vendor` on a connected machine after editing Cargo.toml
+# (temporarily comment out [net] offline to do so).
+
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"
+
+[net]
+offline = true
