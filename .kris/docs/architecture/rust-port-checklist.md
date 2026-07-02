@@ -1,0 +1,72 @@
+# Rust Port — Progress Checklist
+
+**Branch:** `rust-version` · **Plan:** [rust-port-plan.md](rust-port-plan.md) · **Last updated:** 2026-07-02
+
+Living status tracker for the C# → Rust conversion. Tick items here as they
+land; keep one commit-worthy line per item. The plan doc holds the *why* and
+the phase details — this file only tracks *what's done*.
+
+---
+
+## ✅ Done — setup
+
+- [x] `rust-version` branch created
+- [x] Plan written, then verified against the full C# codebase (gaps fixed:
+      settings persistence, card-health rules, network-change refresh, ICMP
+      DNS-resolve nuance, Phase 4 pre-spike gate)
+- [x] Rust toolchain installed: `stable-x86_64-pc-windows-gnu` 1.96.1
+      (no MSVC on the box; GNU host with self-contained linker)
+      + `rustfmt` + `clippy` components
+- [x] Cargo workspace scaffold under `rust/` (`crates/pingy-core`)
+- [x] Air-gap compliance live from day one: 11 crates vendored under
+      `rust/vendor/` (6.6 MB), `.cargo/config.toml` pins
+      `offline = true` + vendored sources; clean offline rebuild verified
+
+## ✅ Done — Phase 1 (`pingy-core`), commits `35560b9`→`02e54a0`
+
+- [x] **Models** (`models.rs`): serde structs for `TargetsConfig`, `Target`,
+      `TargetPort`, `ServiceCheck` + probe result types. Byte-level JSON
+      contract parity with C# verified by tests (snake_case, absent-vs-null
+      optionals, `accept_self_signed: false` written not omitted)
+- [x] **HostNormalizer** (`util/host_normalizer.rs`): `normalize` (URL→host,
+      path/port strip, C# `> 0` guards) + `slugify` (Unicode-aware, collapse,
+      random fallback via std `RandomState` — `getrandom` dropped to dodge the
+      windows-gnu dlltool gap)
+- [x] **ICMP probe** (`probing/icmp.rs`) — **plan risk #1 RESOLVED**:
+      hand-rolled `IcmpSendEcho` FFI against `libiphlpapi.a` (ships with the
+      toolchain), zero new deps, non-admin verified by live loopback test;
+      .NET `IPStatus` names as status strings; DNS resolved before send
+- [x] **TCP port probe** (`probing/tcp.rs`): overall deadline across all
+      resolved addresses, C# status vocabulary. Documented verified platform
+      truth: Windows' ~2s SYN-retry means closed ports read `Timeout` under
+      the 1500 ms default — identical in the C# client
+- [x] **Config loader** (`config/json_target_loader.rs`): exe-relative
+      `config/targets.json`, first-run seed identical to C#, one-time
+      `%LOCALAPPDATA%` migration (copy), atomic `.tmp`+rename save
+- [x] **Lenient-JSON preprocessor** (`config/lenient.rs`): string-aware
+      comment + trailing-comma stripping (C# `JsonCommentHandling.Skip` /
+      `AllowTrailingCommas` parity) without vendoring `json5`
+- [x] **HTTP service check** (`probing/http.rs`): dep-free GET +
+      status-line parse over `TcpStream` under one deadline; all C# test
+      cases ported (path routing, expect mismatch, hang timeout, refused)
+- [x] **44 tests green** · clippy clean · `cargo fmt` clean
+
+## ⬜ Remaining — Phase 1 tail
+
+- [ ] Card-health logic module (tiers, timeout-red rule, accent-vs-overall,
+      proof-of-life, avg/max) — pure Rust, table-driven tests; de-risks Phase 4
+- [ ] `LocalHost` port — `GetAdaptersAddresses` FFI (gateway-preferring NIC
+      pick, CIDR prefix, DNS fallback)
+- [ ] HTTPS for the service check — TLS decision: schannel w/ pinned
+      `windows-sys 0.52` (lean) vs rustls (`ring` C-build risk on windows-gnu);
+      until then https checks report `HttpsNotSupported`
+- [ ] IPv6 ICMP via `Icmp6SendEcho2` (v6 literals report `Ipv6NotSupported`)
+
+## ⬜ Not started — Phases 2–6
+
+- [ ] Phase 2: `pingy-ipc` contracts (serde-framed pipe records)
+- [ ] Phase 3: `pingy-agent` (Windows service, probe loop moves here)
+- [ ] Phase 4: `pingy-widget` UI rewrite (pre-spike gate: frameless +
+      translucent + topmost + drag + tray in Slint, else egui)
+- [ ] Phase 5: `pingy-doctor` CLI stub
+- [ ] Phase 6: cutover & packaging (portable layout, retire `client/`)
