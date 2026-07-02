@@ -4,6 +4,7 @@
 //! GUI and OS-service dependencies so both the widget and the agent can share
 //! it unchanged (see `.kris/docs/architecture/rust-port-plan.md` §2).
 
+pub mod config;
 pub mod models;
 pub mod probing;
 pub mod util;
