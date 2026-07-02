@@ -225,10 +225,13 @@ pull crates from crates.io — that **must** be neutralized:
 
 ## 6. Top risks
 
-1. **ICMP without admin.** `.NET Ping` transparently uses `IcmpSendEcho`. In
-   Rust, most ping crates want raw sockets (admin). Mitigation: call
-   `IcmpSendEcho2` via the `windows` crate directly. **Spike this in Phase 1
-   before anything else** — if it's hard, the whole probe story shifts.
+1. **ICMP without admin.** ~~`.NET Ping` transparently uses `IcmpSendEcho`. In
+   Rust, most ping crates want raw sockets (admin).~~ **RESOLVED (spike done):**
+   `pingy-core/src/probing/icmp.rs` calls `IcmpSendEcho` via hand-rolled FFI —
+   `libiphlpapi.a` ships with the Rust GNU toolchain, so no `windows-sys` dep
+   (whose raw-dylib linking would hit the `dlltool` gap on windows-gnu) and no
+   admin rights. Live loopback test green. Remaining follow-up: IPv6 via
+   `Icmp6SendEcho2` (v6 literals currently report `Ipv6NotSupported`).
 2. **UI rewrite scope.** 5k C# + 2.9k XAML of polished, interactive widget is the
    bulk of the effort and the least mechanical. Drag-reorder + translucent
    frameless + tray + custom sparklines are each non-trivial in any Rust toolkit.
