@@ -5,6 +5,7 @@
 //! it unchanged (see `.kris/docs/architecture/rust-port-plan.md` §2).
 
 pub mod config;
+pub mod health;
 pub mod models;
 pub mod probing;
 pub mod util;

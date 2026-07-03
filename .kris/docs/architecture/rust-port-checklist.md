@@ -1,6 +1,6 @@
 # Rust Port — Progress Checklist
 
-**Branch:** `rust-version` · **Plan:** [rust-port-plan.md](rust-port-plan.md) · **Last updated:** 2026-07-02
+**Branch:** `rust-version` · **Plan:** [rust-port-plan.md](rust-port-plan.md) · **Last updated:** 2026-07-03
 
 Living status tracker for the C# → Rust conversion. Tick items here as they
 land; keep one commit-worthy line per item. The plan doc holds the *why* and
@@ -49,12 +49,16 @@ the phase details — this file only tracks *what's done*.
 - [x] **HTTP service check** (`probing/http.rs`): dep-free GET +
       status-line parse over `TcpStream` under one deadline; all C# test
       cases ported (path routing, expect mismatch, hang timeout, refused)
-- [x] **44 tests green** · clippy clean · `cargo fmt` clean
+- [x] **Card-health module** (`health.rs`): pure port of the
+      `TargetStatusViewModel` rules — latency tiers, timeout-red rule
+      (≥3 run / ≥6 total → red, any → amber floor), accent-vs-overall split,
+      proof-of-life cap, UP/NO PING/DOWN badge, avg/max over successes,
+      dot/flag viz buffers, sparkline runs (gaps + nub semantics), plus the
+      `MainViewModel.RecomputeHealth` global rollup. Emits `Tier`/`Badge`
+      enums (GUI maps to colors) — de-risks Phase 4. 29 table-driven tests
+- [x] **73 tests green** · clippy clean · `cargo fmt` clean
 
 ## ⬜ Remaining — Phase 1 tail
-
-- [ ] Card-health logic module (tiers, timeout-red rule, accent-vs-overall,
-      proof-of-life, avg/max) — pure Rust, table-driven tests; de-risks Phase 4
 - [ ] `LocalHost` port — `GetAdaptersAddresses` FFI (gateway-preferring NIC
       pick, CIDR prefix, DNS fallback)
 - [ ] HTTPS for the service check — TLS decision: schannel w/ pinned
