@@ -56,11 +56,14 @@ the phase details — this file only tracks *what's done*.
       dot/flag viz buffers, sparkline runs (gaps + nub semantics), plus the
       `MainViewModel.RecomputeHealth` global rollup. Emits `Tier`/`Badge`
       enums (GUI maps to colors) — de-risks Phase 4. 29 table-driven tests
-- [x] **73 tests green** · clippy clean · `cargo fmt` clean
+- [x] **LocalHost** (`util/local_host.rs`): `GetAdaptersAddresses` FFI
+      (truncated x64 struct with offset-asserting tests), gateway-preferring
+      stable NIC pick, loopback/tunnel/down filters, CIDR prefix, 0.0.0.0
+      gateway exclusion, hostname-resolve fallback; `GetComputerNameW` for
+      the device name; live-verified via `examples/local_host.rs`
+- [x] **77 tests green** · clippy clean · `cargo fmt` clean
 
 ## ⬜ Remaining — Phase 1 tail
-- [ ] `LocalHost` port — `GetAdaptersAddresses` FFI (gateway-preferring NIC
-      pick, CIDR prefix, DNS fallback)
 - [ ] HTTPS for the service check — TLS decision: schannel w/ pinned
       `windows-sys 0.52` (lean) vs rustls (`ring` C-build risk on windows-gnu);
       until then https checks report `HttpsNotSupported`
