@@ -61,13 +61,16 @@ the phase details — this file only tracks *what's done*.
       stable NIC pick, loopback/tunnel/down filters, CIDR prefix, 0.0.0.0
       gateway exclusion, hostname-resolve fallback; `GetComputerNameW` for
       the device name; live-verified via `examples/local_host.rs`
-- [x] **77 tests green** · clippy clean · `cargo fmt` clean
+- [x] **IPv6 ICMP** (`probing/icmp.rs`): `Icmp6SendEcho2` FFI — packed
+      `IPV6_ADDRESS_EX` (pshpack1, 26 B) reply layout asserted by tests,
+      unspecified-source send, scope-id passthrough for link-local; hostnames
+      still prefer IPv4, v6 literals / v6-only hosts go v6. `::1` live-verified
+- [x] **78 tests green** · clippy clean · `cargo fmt` clean
 
 ## ⬜ Remaining — Phase 1 tail
 - [ ] HTTPS for the service check — TLS decision: schannel w/ pinned
       `windows-sys 0.52` (lean) vs rustls (`ring` C-build risk on windows-gnu);
       until then https checks report `HttpsNotSupported`
-- [ ] IPv6 ICMP via `Icmp6SendEcho2` (v6 literals report `Ipv6NotSupported`)
 
 ## ⬜ Not started — Phases 2–6
 
