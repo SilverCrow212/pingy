@@ -65,12 +65,23 @@ the phase details — this file only tracks *what's done*.
       `IPV6_ADDRESS_EX` (pshpack1, 26 B) reply layout asserted by tests,
       unspecified-source send, scope-id passthrough for link-local; hostnames
       still prefer IPv4, v6 literals / v6-only hosts go v6. `::1` live-verified
-- [x] **78 tests green** · clippy clean · `cargo fmt` clean
+- [x] **HTTPS service check** (`probing/tls.rs` + `http.rs`) — **TLS decision
+      RESOLVED**: hand-rolled schannel/SSPI FFI (`libsecur32.a` ships with the
+      toolchain), zero new vendored deps — beat both planned options (pinned
+      windows-sys, rustls). `TlsStream` slots between the socket and the
+      existing parser: same single deadline (re-armed before every internal
+      socket op), strict = schannel auto-validation → `CertInvalid`,
+      `accept_self_signed` = `SCH_CRED_MANUAL_CRED_VALIDATION` (C# lax-client
+      parity), TLS 1.3 session tickets handled via handshake re-drive. C# TLS
+      test cases ported (PowerShell SslStream responder,
+      `tests/tls_test_server.ps1`); live-verified strict/cert-invalid/lax
+      against example.com + self-signed.badssl.com. Bonus parity fix: the
+      check now walks all resolved A/AAAA addresses like HttpClient (it
+      previously stopped at the first)
+- [x] **81 tests green** · clippy clean · `cargo fmt` clean
 
-## ⬜ Remaining — Phase 1 tail
-- [ ] HTTPS for the service check — TLS decision: schannel w/ pinned
-      `windows-sys 0.52` (lean) vs rustls (`ring` C-build risk on windows-gnu);
-      until then https checks report `HttpsNotSupported`
+**Phase 1 is complete** — `pingy-core` covers models, config, all probes
+(ICMP v4/v6, TCP, HTTP/HTTPS), health rules, and local-host identity.
 
 ## ⬜ Not started — Phases 2–6
 

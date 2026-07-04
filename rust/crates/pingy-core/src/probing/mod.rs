@@ -4,6 +4,8 @@ pub mod http;
 #[cfg(windows)]
 pub mod icmp;
 pub mod tcp;
+#[cfg(windows)]
+pub mod tls;
 
 pub use http::HttpServiceCheck;
 #[cfg(windows)]
