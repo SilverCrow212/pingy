@@ -14,12 +14,16 @@
 //! deps, air-gap tree untouched. If Phase 4 outgrows GDI painting, that is
 //! the moment to revisit the toolkit question with an ADR.
 //!
-//! Architecture mirrors the C# widget's direct-probe mode (the documented
-//! bring-up path while the Phase 3 agent doesn't exist yet): a background
-//! worker loads `config/targets.json` (exe-relative, seeded on first run),
-//! probes all targets in parallel each interval via `pingy-core`, publishes a
-//! render-ready view under a mutex, and posts `WM_APP_REFRESH`; the UI thread
-//! only paints that view.
+//! Data comes from one of two sources, hot-swapped by a background worker
+//! (the plan's bring-up posture): **agent mode** connects to the Phase 3
+//! agent's named pipe (`pingy-ipc` handshake → snapshot → subscribe → live
+//! `PingUpdate`/`PortUpdate` stream — config and probing owned by the agent),
+//! and **direct mode** is the fallback whenever the pipe is absent or drops —
+//! the widget loads `config/targets.json` itself and probes via `pingy-core`
+//! exactly like the C# widget's direct path, retrying the pipe every round.
+//! Either way the widget owns its health ring buffers (`CardHealth` — health
+//! is never on the wire) and publishes a render-ready view under a mutex +
+//! `WM_APP_REFRESH`; the UI thread only paints that view.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -39,6 +43,7 @@ fn main() {
 #[cfg(windows)]
 mod app {
     use std::collections::HashMap;
+    use std::fs::{File, OpenOptions};
     use std::ptr;
     use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::Mutex;
@@ -47,9 +52,12 @@ mod app {
 
     use pingy_core::config::JsonTargetLoader;
     use pingy_core::health::{global_health, Badge, CardHealth, Tier, Tone, MINI_DOTS_COUNT};
-    use pingy_core::models::{PortHealth, ServiceCheckResult, TcpProbeResult};
+    use pingy_core::models::{PingResult, PortHealth, ServiceCheckResult, Target, TcpProbeResult};
     use pingy_core::probing::{HttpServiceCheck, Pinger, TcpPortProbe};
     use pingy_core::util::local_host;
+    use pingy_ipc::{
+        read_message, write_message_flush, ClientMessage, ServerMessage, PROTOCOL_VERSION,
+    };
 
     use crate::win32::*;
 
@@ -140,7 +148,7 @@ mod app {
         }
     }
 
-    // ---- probe worker ------------------------------------------------------
+    // ---- data sources: agent pipe (preferred), direct probing (fallback) ---
 
     fn classify_port(tcp: &TcpProbeResult, l7: Option<&ServiceCheckResult>) -> PortHealth {
         if !tcp.connected {
@@ -166,112 +174,177 @@ mod app {
         s
     }
 
-    fn worker() {
-        let loader = JsonTargetLoader::new(None);
-        let cfg = match loader.load() {
-            Ok(cfg) => cfg,
-            Err(e) => {
-                publish(AppView {
-                    tone: Tone::Magenta,
-                    status: format!("config error: {e}"),
-                    identity: identity_line(),
-                    ..Default::default()
-                });
-                return;
-            }
-        };
-        let targets = cfg.targets;
-        let interval = Duration::from_secs(cfg.interval_seconds.max(1) as u64);
-        let identity = identity_line();
+    enum Source {
+        /// Fed by the agent over the named pipe; carries the agent's version.
+        Agent(String),
+        /// Widget probes via `pingy-core` itself (pipe absent/down).
+        Direct,
+    }
 
-        if targets.is_empty() {
-            publish(AppView {
-                tone: Tone::Yellow,
-                status: "no targets — edit config/targets.json next to the exe".into(),
+    /// One state, both sources: targets + interval (from the agent's snapshot
+    /// or the local config), latest raw results, and the widget-owned health
+    /// ring buffers. `hist` survives source switches so a pipe flap doesn't
+    /// blank 90 samples of history.
+    struct Model {
+        targets: Vec<Target>,
+        interval_seconds: i32,
+        hist: HashMap<String, CardHealth>,
+        latest_ping: HashMap<String, PingResult>,
+        latest_ports: HashMap<String, HashMap<u16, PortHealth>>,
+        identity: String,
+        source: Source,
+    }
+
+    impl Model {
+        fn new(identity: String) -> Self {
+            Self {
+                targets: Vec::new(),
+                interval_seconds: 3,
+                hist: HashMap::new(),
+                latest_ping: HashMap::new(),
+                latest_ports: HashMap::new(),
                 identity,
-                ..Default::default()
-            });
-            return;
+                source: Source::Direct,
+            }
         }
 
-        publish(AppView {
-            tone: Tone::Yellow,
-            status: format!("probing {} targets…", targets.len()),
-            identity: identity.clone(),
-            ..Default::default()
-        });
+        fn source_label(&self) -> String {
+            match &self.source {
+                Source::Agent(v) => format!("agent v{v}"),
+                Source::Direct => "direct".into(),
+            }
+        }
 
-        let pinger = Pinger::new();
-        let tcp = TcpPortProbe::new();
-        let http = HttpServiceCheck::new();
-        let mut hist: HashMap<String, CardHealth> = HashMap::new();
+        fn set_targets(&mut self, targets: Vec<Target>, interval_seconds: i32) {
+            self.targets = targets;
+            self.interval_seconds = interval_seconds.max(1);
+            self.hist
+                .retain(|id, _| self.targets.iter().any(|t| &t.id == id));
+            self.latest_ping
+                .retain(|id, _| self.targets.iter().any(|t| &t.id == id));
+            self.latest_ports
+                .retain(|id, _| self.targets.iter().any(|t| &t.id == id));
+        }
 
-        loop {
-            let round_start = Instant::now();
+        /// Fold a ping into the health history. Dedupe by the probe's `at`
+        /// timestamp: a reconnect snapshot re-delivers the last known result,
+        /// which must not count as a second sample.
+        fn record_ping(&mut self, ping: PingResult) {
+            let dup = self
+                .latest_ping
+                .get(&ping.target_id)
+                .is_some_and(|prev| prev.at == ping.at);
+            if !dup {
+                self.hist
+                    .entry(ping.target_id.clone())
+                    .or_default()
+                    .push(ping.success, ping.rtt_ms);
+            }
+            self.latest_ping.insert(ping.target_id.clone(), ping);
+        }
 
-            // Fan out to all targets in parallel, like the C# widget's probe
-            // loop; results come back in target order.
-            let results: Vec<_> = thread::scope(|sc| {
-                let handles: Vec<_> = targets
+        fn record_port(&mut self, target_id: &str, port: u16, health: PortHealth) {
+            self.latest_ports
+                .entry(target_id.to_string())
+                .or_default()
+                .insert(port, health);
+        }
+
+        /// Fold one agent message into the model.
+        fn apply(&mut self, msg: ServerMessage) {
+            match msg {
+                ServerMessage::Snapshot(s) => {
+                    self.set_targets(s.targets, s.interval_seconds);
+                    for st in s.statuses {
+                        if let Some(p) = st.last_ping {
+                            self.record_ping(p);
+                        }
+                        for pr in st.ports {
+                            self.record_port(&pr.target_id, pr.port, pr.health);
+                        }
+                    }
+                }
+                ServerMessage::ConfigChanged {
+                    interval_seconds,
+                    targets,
+                } => self.set_targets(targets, interval_seconds),
+                ServerMessage::PingUpdate { result } => self.record_ping(result),
+                ServerMessage::PortUpdate { result } => {
+                    self.record_port(&result.target_id, result.port, result.health)
+                }
+                // Welcome is consumed by the handshake; Ack/Error matter once
+                // the widget sends mutations (add/edit dialogs, later Phase 4).
+                ServerMessage::Welcome { .. }
+                | ServerMessage::Ack { .. }
+                | ServerMessage::Error { .. } => {}
+            }
+        }
+
+        /// Render-ready view of the current state (same card semantics as the
+        /// C# widget; ports not yet probed this session get no ✓/!/✗ mark and
+        /// don't count against health).
+        fn rebuild(&self) -> AppView {
+            if self.targets.is_empty() {
+                return AppView {
+                    tone: Tone::Yellow,
+                    status: format!(
+                        "no targets — edit config/targets.json next to the exe · {}",
+                        self.source_label()
+                    ),
+                    identity: self.identity.clone(),
+                    ..Default::default()
+                };
+            }
+
+            let never_probed = CardHealth::default();
+            let mut cards = Vec::with_capacity(self.targets.len());
+            let mut badges = Vec::with_capacity(self.targets.len());
+
+            for target in &self.targets {
+                let card = self.hist.get(&target.id).unwrap_or(&never_probed);
+                let ports: Vec<(u16, Option<PortHealth>)> = target
+                    .ports
+                    .as_deref()
+                    .unwrap_or(&[])
                     .iter()
-                    .map(|t| {
-                        let (pinger, tcp, http) = (&pinger, &tcp, &http);
-                        sc.spawn(move || {
-                            let ping = pinger.ping(t, PROBE_TIMEOUT);
-                            let ports: Vec<(u16, PortHealth)> = t
-                                .ports
-                                .as_deref()
-                                .unwrap_or(&[])
-                                .iter()
-                                .map(|p| {
-                                    let tcp_res = tcp.probe(t, p.number, PROBE_TIMEOUT);
-                                    let l7 =
-                                        p.check.as_ref().map(|_| http.check(t, p, PROBE_TIMEOUT));
-                                    (p.number, classify_port(&tcp_res, l7.as_ref()))
-                                })
-                                .collect();
-                            (ping, ports)
-                        })
+                    .map(|p| {
+                        let h = self
+                            .latest_ports
+                            .get(&target.id)
+                            .and_then(|m| m.get(&p.number))
+                            .copied();
+                        (p.number, h)
                     })
                     .collect();
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-
-            let mut cards = Vec::with_capacity(targets.len());
-            let mut badges = Vec::with_capacity(targets.len());
-
-            for (target, (ping, ports)) in targets.iter().zip(&results) {
-                let card = hist.entry(target.id.clone()).or_default();
-                card.push(ping.success, ping.rtt_ms);
-
-                let port_health: Vec<PortHealth> = ports.iter().map(|(_, h)| *h).collect();
+                let port_health: Vec<PortHealth> = ports.iter().filter_map(|(_, h)| *h).collect();
                 let badge = card.badge(&port_health);
                 let tiers = card.evaluate(&port_health);
                 let stats = card.stats();
                 badges.push(badge);
 
                 let mut sub = target.host.clone();
-                for (num, h) in ports {
+                for (num, h) in &ports {
                     let mark = match h {
-                        PortHealth::Ok => "✓",
-                        PortHealth::Degraded => "!",
-                        PortHealth::Down => "✗",
+                        Some(PortHealth::Ok) => "✓",
+                        Some(PortHealth::Degraded) => "!",
+                        Some(PortHealth::Down) => "✗",
+                        None => "",
                     };
                     sub.push_str(&format!("  :{num}{mark}"));
                 }
 
-                let rtt = if ping.success {
-                    format!("{:.1} ms", ping.rtt_ms.unwrap_or(0.0))
-                } else {
-                    "—".into()
+                let ping = self.latest_ping.get(&target.id);
+                let rtt = match ping {
+                    Some(p) if p.success => format!("{:.1} ms", p.rtt_ms.unwrap_or(0.0)),
+                    _ => "—".into(),
                 };
-                let info = if ping.success {
-                    match (stats.avg_ms, stats.max_ms) {
+                let info = match ping {
+                    Some(p) if p.success => match (stats.avg_ms, stats.max_ms) {
                         (Some(avg), Some(max)) => format!("avg {avg:.1} · max {max:.1}"),
                         _ => String::new(),
-                    }
-                } else {
-                    ping.status.clone()
+                    },
+                    Some(p) => p.status.clone(),
+                    None => String::new(),
                 };
 
                 cards.push(CardView {
@@ -287,22 +360,170 @@ mod app {
             }
 
             let g = global_health(&badges);
-            publish(AppView {
+            AppView {
                 cards,
                 tone: g.tone,
                 status: format!(
-                    "{} · {} targets · every {}s",
+                    "{} · {} targets · every {}s · {}",
                     g.label,
-                    targets.len(),
-                    interval.as_secs()
+                    self.targets.len(),
+                    self.interval_seconds,
+                    self.source_label()
                 ),
-                identity: identity.clone(),
-            });
-
-            let elapsed = round_start.elapsed();
-            if elapsed < interval {
-                thread::sleep(interval - elapsed);
+                identity: self.identity.clone(),
             }
+        }
+    }
+
+    // ---- agent mode --------------------------------------------------------
+
+    /// Client side of the named pipe needs no FFI: `OpenOptions` on
+    /// `\\.\pipe\...` connects to a waiting server instance.
+    fn try_connect() -> Option<File> {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(pingy_ipc::PIPE_NAME)
+            .ok()
+    }
+
+    /// Speak the protocol until the connection drops: handshake, then fold
+    /// the snapshot + live stream into the model. Subscribing after `Hello`
+    /// arms the push stream; `ProbeNow` freshens the data immediately instead
+    /// of waiting out the agent's current interval.
+    fn agent_session(model: &mut Model, mut pipe: File) {
+        if write_message_flush(
+            &mut pipe,
+            &ClientMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+            },
+        )
+        .is_err()
+        {
+            return;
+        }
+        match read_message::<_, ServerMessage>(&mut pipe) {
+            Ok(ServerMessage::Welcome { agent_version, .. }) => {
+                model.source = Source::Agent(agent_version);
+            }
+            // Version-mismatch Error, garbage, or a dropped pipe: not our
+            // agent — the caller falls back to direct probing.
+            _ => return,
+        }
+        if write_message_flush(&mut pipe, &ClientMessage::Subscribe).is_err() {
+            return;
+        }
+        let _ = write_message_flush(&mut pipe, &ClientMessage::ProbeNow { target_id: None });
+
+        // The Snapshot queued right behind Welcome arrives here first.
+        while let Ok(msg) = read_message::<_, ServerMessage>(&mut pipe) {
+            model.apply(msg);
+            publish(model.rebuild());
+        }
+    }
+
+    // ---- direct mode -------------------------------------------------------
+
+    /// Probe via `pingy-core` (the C# widget's direct path) until the agent's
+    /// pipe appears; returns the connected pipe. Config is loaded from disk
+    /// once per fallback entry — in agent mode it comes over the wire instead.
+    fn direct_until_pipe(model: &mut Model) -> File {
+        model.source = Source::Direct;
+        match JsonTargetLoader::new(None).load() {
+            Ok(cfg) => {
+                model.set_targets(cfg.targets, cfg.interval_seconds);
+                publish(model.rebuild());
+            }
+            Err(e) => {
+                // Keep whatever targets the model already has (e.g. from a
+                // just-lost agent session) and surface the error.
+                publish(AppView {
+                    tone: Tone::Magenta,
+                    status: format!("config error: {e} · direct"),
+                    identity: model.identity.clone(),
+                    ..Default::default()
+                });
+            }
+        }
+
+        let pinger = Pinger::new();
+        let tcp = TcpPortProbe::new();
+        let http = HttpServiceCheck::new();
+
+        loop {
+            if model.targets.is_empty() {
+                // Nothing to probe; just watch for the agent (which may have
+                // config of its own) at a gentle cadence.
+                thread::sleep(Duration::from_secs(2));
+            } else {
+                let round_start = Instant::now();
+                let targets = model.targets.clone();
+
+                // Fan out to all targets in parallel, like the C# widget's
+                // probe loop; results come back in target order.
+                let results: Vec<(PingResult, Vec<(u16, PortHealth)>)> = thread::scope(|sc| {
+                    let handles: Vec<_> = targets
+                        .iter()
+                        .map(|t| {
+                            let (pinger, tcp, http) = (&pinger, &tcp, &http);
+                            sc.spawn(move || {
+                                let ping = pinger.ping(t, PROBE_TIMEOUT);
+                                let ports: Vec<(u16, PortHealth)> = t
+                                    .ports
+                                    .as_deref()
+                                    .unwrap_or(&[])
+                                    .iter()
+                                    .map(|p| {
+                                        let tcp_res = tcp.probe(t, p.number, PROBE_TIMEOUT);
+                                        let l7 = p
+                                            .check
+                                            .as_ref()
+                                            .map(|_| http.check(t, p, PROBE_TIMEOUT));
+                                        (p.number, classify_port(&tcp_res, l7.as_ref()))
+                                    })
+                                    .collect();
+                                (ping, ports)
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+
+                for (target, (ping, ports)) in targets.iter().zip(results) {
+                    model.record_ping(ping);
+                    for (num, h) in ports {
+                        model.record_port(&target.id, num, h);
+                    }
+                }
+                publish(model.rebuild());
+
+                let interval = Duration::from_secs(model.interval_seconds as u64);
+                let elapsed = round_start.elapsed();
+                if elapsed < interval {
+                    thread::sleep(interval - elapsed);
+                }
+            }
+
+            // Pipe check *after* the round: also spaces out retries when an
+            // agent is reachable but the handshake keeps failing (version
+            // mismatch), instead of spinning reconnect attempts.
+            if let Some(pipe) = try_connect() {
+                return pipe;
+            }
+        }
+    }
+
+    // ---- worker ------------------------------------------------------------
+
+    fn worker() {
+        let mut model = Model::new(identity_line());
+        // Prefer the agent from the very first paint if it's already up.
+        let mut pipe = try_connect();
+        loop {
+            if let Some(p) = pipe.take() {
+                agent_session(&mut model, p);
+            }
+            pipe = Some(direct_until_pipe(&mut model));
         }
     }
 
