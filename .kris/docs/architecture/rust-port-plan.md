@@ -1,6 +1,6 @@
 # Rust Port Plan — `pingy-windows`
 
-**Status:** Phases 1–2 complete; Phase 3 next · **Branch:** `rust-version` · **Author:** planning pass 2026-07-02
+**Status:** Phases 1–3 complete; Phase 4 (widget UI) in progress · **Branch:** `rust-version` · **Author:** planning pass 2026-07-02
 
 > **Progress tracking** lives in [rust-port-checklist.md](rust-port-checklist.md)
 > — tick items there as they land; this doc holds the why and the phase details.

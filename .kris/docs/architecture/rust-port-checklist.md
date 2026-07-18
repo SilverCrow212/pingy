@@ -118,6 +118,45 @@ unchanged.
 **Phase 2 is complete** — the widget↔agent pipe has its contract; Phase 3
 (`pingy-agent`) implements the server side over a real named pipe.
 
+## ✅ Done — Phase 3 (`pingy-agent`), 2026-07-18
+
+Zero new vendored deps throughout: hand-rolled kernel32 named-pipe FFI +
+advapi32 SCM FFI, std threads only (no tokio — the plan's async-runtime row
+turned out unnecessary at this scale).
+
+- [x] **Settings store** (`pingy-core/config/settings_store.rs`): C#
+      `SettingsStore`/`AppSettings` port — exe-relative
+      `config/settings.json`, snake_case string enums, out-of-range
+      opacity/zoom sanitize to defaults (never an invisible window), load
+      degrades to defaults instead of erroring. 9 tests incl. parsing a
+      C#-written file
+- [x] **Named-pipe server** (`pipe.rs`): `CreateNamedPipeW`/
+      `ConnectNamedPipe`/`PeekNamedPipe` FFI; accepted instances handed out
+      as `std::fs::File` so the sync `pingy-ipc` framing works unchanged.
+      Clients (tests, widget) need no FFI — `OpenOptions` on `\\.\pipe\...`
+- [x] **Agent core** (`server.rs`): owns config + probe loop (scoped-thread
+      fan-out per round, condvar-paced, `ProbeNow`/config-change pokes);
+      per-client single-owner poll loop (peek-before-read sidesteps the
+      sync-pipe read/write deadlock); save-first mutations via
+      `JsonTargetLoader` with typed `ErrorKind` replies; broadcasts
+      `PingUpdate`/`PortUpdate`/`ConfigChanged` to subscribers
+- [x] **SCM service wrapper** (`service.rs`): advapi32 FFI —
+      `StartServiceCtrlDispatcherW`, ctrl handler (STOP/SHUTDOWN →
+      `Agent::shutdown()` orderly unwind), `SetServiceStatus` lifecycle;
+      `install`/`uninstall` verbs (`CreateServiceW` LocalSystem auto-start,
+      binPath `"<exe>" --service`, `DeleteService`). Console mode stays the
+      default for debuggable bring-up
+- [x] **5 end-to-end tests** over real named pipes (handshake+snapshot,
+      protocol-version reject, mutations ack/persist/validate, live
+      subscriber updates, shutdown unwind) · clippy clean · fmt clean.
+      Workspace total now **107 tests**. Live-verified: `--help`,
+      `--service` from a console (friendly error-1063 message), console
+      serve. *Not yet verified: an actual elevated `install` + `sc start`
+      run — needs an admin shell*
+
+**Phase 3 is complete** — the two-process split is real on the Rust side;
+the widget's remaining half is consuming the pipe (Phase 4 parity list).
+
 ## 🟨 In progress — Phase 4 (`pingy-widget` UI), first slice 2026-07-18
 
 **Toolkit decision:** neither Slint nor egui — both would add hundreds of
@@ -137,14 +176,15 @@ outgrows GDI painting.
       by screenshot (UP/DOWN/HTTPS-check cards + DEGRADED rollup all correct)
 - [x] Console demo: `pingy-core/examples/monitor.rs` — same probe+health loop
       in the terminal (`cargo run --example monitor -- --help`)
+- [ ] Widget consumes the agent pipe (Phase 3 is serving) with fallback to
+      direct probing when the pipe is down — the plan's bring-up posture
 - [ ] Remaining Phase 4 parity: frameless/translucent chrome, tray icon +
       close-prompt, sparkline line chart, sort modes + tag filter, drag-
-      reorder, add/edit/delete dialogs, settings panel, mini mode,
-      network-change identity refresh
+      reorder, add/edit/delete dialogs, settings panel (SettingsStore is
+      ported and waiting), mini mode, network-change identity refresh
 
-## ⬜ Not started — Phases 3, 5, 6
+## ⬜ Not started — Phases 5, 6
 
-- [ ] Phase 3: `pingy-agent` (Windows service, probe loop moves here)
 - [ ] Phase 5: `pingy-doctor` CLI stub
 - [ ] Phase 6: cutover & packaging (portable layout, retire `client/`)
 
