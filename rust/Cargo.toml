@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/pingy-core"]
+members = ["crates/pingy-core", "crates/pingy-ipc"]
 
 # Shared metadata for all crates in the workspace.
 [workspace.package]
@@ -15,3 +15,5 @@ publish = false
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Intra-workspace path dep — the domain core the pipe contracts carry.
+pingy-core = { path = "crates/pingy-core" }
