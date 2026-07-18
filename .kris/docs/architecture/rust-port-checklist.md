@@ -176,8 +176,15 @@ outgrows GDI painting.
       by screenshot (UP/DOWN/HTTPS-check cards + DEGRADED rollup all correct)
 - [x] Console demo: `pingy-core/examples/monitor.rs` — same probe+health loop
       in the terminal (`cargo run --example monitor -- --help`)
-- [ ] Widget consumes the agent pipe (Phase 3 is serving) with fallback to
-      direct probing when the pipe is down — the plan's bring-up posture
+- [x] Widget consumes the agent pipe with direct-probe fallback (2026-07-18):
+      handshake → snapshot → subscribe → live update stream folded into one
+      `Model`; hot-swaps to direct probing when the pipe drops and back when
+      it returns, health ring buffers surviving the switch (pings deduped by
+      probe timestamp so reconnect snapshots don't double-count). Status bar
+      names the active source. Live-verified by screenshot: agent mode,
+      kill-agent fallback, reconnect, and a second pipe client's
+      `set_interval` → `ConfigChanged` reaching the widget live. Verify
+      recipe persisted as `rust/.claude/skills/verify`
 - [ ] Remaining Phase 4 parity: frameless/translucent chrome, tray icon +
       close-prompt, sparkline line chart, sort modes + tag filter, drag-
       reorder, add/edit/delete dialogs, settings panel (SettingsStore is
