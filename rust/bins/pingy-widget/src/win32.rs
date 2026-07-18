@@ -88,23 +88,112 @@ pub struct PaintStruct {
 
 // ---- window/class styles --------------------------------------------------
 pub const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+pub const WS_POPUP: u32 = 0x8000_0000;
+pub const WS_THICKFRAME: u32 = 0x0004_0000;
 pub const WS_VISIBLE: u32 = 0x1000_0000;
 pub const WS_EX_TOPMOST: u32 = 0x0000_0008;
 pub const WS_EX_APPWINDOW: u32 = 0x0004_0000;
+pub const WS_EX_LAYERED: u32 = 0x0008_0000;
 pub const CS_HREDRAW: u32 = 0x0002;
 pub const CS_VREDRAW: u32 = 0x0001;
 pub const CW_USEDEFAULT: i32 = 0x8000_0000u32 as i32;
 pub const SW_SHOW: i32 = 5;
+pub const SW_HIDE: i32 = 0;
+pub const LWA_ALPHA: u32 = 0x0002;
 
 // ---- messages -------------------------------------------------------------
 pub const WM_DESTROY: u32 = 0x0002;
 pub const WM_SIZE: u32 = 0x0005;
+pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_PAINT: u32 = 0x000F;
 pub const WM_ERASEBKGND: u32 = 0x0014;
+pub const WM_GETMINMAXINFO: u32 = 0x0024;
+pub const WM_NCCALCSIZE: u32 = 0x0083;
+pub const WM_NCHITTEST: u32 = 0x0084;
+pub const WM_COMMAND: u32 = 0x0111;
+pub const WM_LBUTTONUP: u32 = 0x0202;
+pub const WM_RBUTTONUP: u32 = 0x0205;
+pub const WM_MOUSEWHEEL: u32 = 0x020A;
 pub const WM_DPICHANGED: u32 = 0x02E0;
 pub const WM_APP: u32 = 0x8000;
 /// Posted by the probe worker after it publishes a fresh view.
 pub const WM_APP_REFRESH: u32 = WM_APP + 1;
+/// Tray icon callback (`NOTIFYICONDATAW.uCallbackMessage`).
+pub const WM_APP_TRAY: u32 = WM_APP + 2;
+
+// ---- hit-test results -----------------------------------------------------
+pub const HTCLIENT: isize = 1;
+pub const HTCAPTION: isize = 2;
+pub const HTLEFT: isize = 10;
+pub const HTRIGHT: isize = 11;
+pub const HTTOP: isize = 12;
+pub const HTTOPLEFT: isize = 13;
+pub const HTTOPRIGHT: isize = 14;
+pub const HTBOTTOM: isize = 15;
+pub const HTBOTTOMLEFT: isize = 16;
+pub const HTBOTTOMRIGHT: isize = 17;
+
+// ---- mouse-wheel modifiers ------------------------------------------------
+pub const MK_SHIFT: usize = 0x0004;
+pub const MK_CONTROL: usize = 0x0008;
+
+// ---- SetWindowPos z-order handles ----------------------------------------
+pub const HWND_TOPMOST: Hwnd = -1;
+pub const HWND_NOTOPMOST: Hwnd = -2;
+pub const SWP_NOSIZE: u32 = 0x0001;
+pub const SWP_NOMOVE: u32 = 0x0002;
+
+// ---- message box ----------------------------------------------------------
+pub const MB_YESNOCANCEL: u32 = 0x0003;
+pub const MB_ICONQUESTION: u32 = 0x0020;
+pub const IDCANCEL: i32 = 2;
+pub const IDYES: i32 = 6;
+pub const IDNO: i32 = 7;
+
+// ---- menus ----------------------------------------------------------------
+pub const MF_STRING: u32 = 0x0000;
+pub const MF_CHECKED: u32 = 0x0008;
+pub const MF_SEPARATOR: u32 = 0x0800;
+pub const TPM_RIGHTBUTTON: u32 = 0x0002;
+pub const TPM_RETURNCMD: u32 = 0x0100;
+
+// ---- tray (Shell_NotifyIconW) ---------------------------------------------
+pub const NIM_ADD: u32 = 0;
+pub const NIM_DELETE: u32 = 2;
+pub const NIF_MESSAGE: u32 = 0x0001;
+pub const NIF_ICON: u32 = 0x0002;
+pub const NIF_TIP: u32 = 0x0004;
+pub const IDI_APPLICATION: *const u16 = 32512 as *const u16;
+
+/// x64 layout, 976 bytes (`NOTIFYICONDATAW` current version); `#[repr(C)]`
+/// reproduces the C padding (4 after `cb_size`, 4 after `u_callback_message`).
+#[repr(C)]
+pub struct NotifyIconDataW {
+    pub cb_size: u32,
+    pub h_wnd: Hwnd,
+    pub u_id: u32,
+    pub u_flags: u32,
+    pub u_callback_message: u32,
+    pub h_icon: Handle,
+    pub sz_tip: [u16; 128],
+    pub dw_state: u32,
+    pub dw_state_mask: u32,
+    pub sz_info: [u16; 256],
+    pub u_version: u32,
+    pub sz_info_title: [u16; 64],
+    pub dw_info_flags: u32,
+    pub guid_item: [u8; 16],
+    pub h_balloon_icon: Handle,
+}
+
+#[repr(C)]
+pub struct MinMaxInfo {
+    pub pt_reserved: Point,
+    pub pt_max_size: Point,
+    pub pt_max_position: Point,
+    pub pt_min_track_size: Point,
+    pub pt_max_track_size: Point,
+}
 
 // ---- drawing --------------------------------------------------------------
 pub const DT_LEFT: u32 = 0x0000;
@@ -150,6 +239,40 @@ pub fn wide_n(s: &str) -> Vec<u16> {
 #[link(name = "kernel32")]
 extern "system" {
     pub fn GetModuleHandleW(lpModuleName: *const u16) -> Handle;
+    pub fn LoadLibraryW(lpLibFileName: *const u16) -> Handle;
+    pub fn GetProcAddress(hModule: Handle, lpProcName: *const u8) -> *const c_void;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    pub fn Shell_NotifyIconW(dwMessage: u32, lpData: *mut NotifyIconDataW) -> i32;
+}
+
+/// Round the window corners on Windows 11 (`DWMWA_WINDOW_CORNER_PREFERENCE`).
+/// `libdwmapi.a` does not ship with the GNU toolchain, so resolve
+/// `DwmSetWindowAttribute` at runtime; silently a no-op where unavailable.
+pub fn try_round_corners(hwnd: Hwnd) {
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_ROUND: u32 = 2;
+    type DwmSetWindowAttributeFn = unsafe extern "system" fn(Hwnd, u32, *const c_void, u32) -> i32;
+    unsafe {
+        let lib = LoadLibraryW(wide("dwmapi.dll").as_ptr());
+        if lib == 0 {
+            return;
+        }
+        let p = GetProcAddress(lib, c"DwmSetWindowAttribute".as_ptr().cast());
+        if p.is_null() {
+            return;
+        }
+        let f: DwmSetWindowAttributeFn = std::mem::transmute(p);
+        let pref = DWMWCP_ROUND;
+        f(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&pref as *const u32).cast(),
+            4,
+        );
+    }
 }
 
 #[link(name = "user32")]
@@ -200,6 +323,27 @@ extern "system" {
     ) -> i32;
     pub fn GetDpiForWindow(hWnd: Hwnd) -> u32;
     pub fn SetProcessDpiAwarenessContext(value: isize) -> i32;
+    pub fn DestroyWindow(hWnd: Hwnd) -> i32;
+    pub fn GetWindowRect(hWnd: Hwnd, lpRect: *mut Rect) -> i32;
+    pub fn SetLayeredWindowAttributes(hWnd: Hwnd, crKey: u32, bAlpha: u8, dwFlags: u32) -> i32;
+    pub fn IsWindowVisible(hWnd: Hwnd) -> i32;
+    pub fn SetForegroundWindow(hWnd: Hwnd) -> i32;
+    pub fn GetCursorPos(lpPoint: *mut Point) -> i32;
+    pub fn MessageBoxW(hWnd: Hwnd, lpText: *const u16, lpCaption: *const u16, uType: u32) -> i32;
+    pub fn LoadIconW(hInstance: Handle, lpIconName: *const u16) -> Handle;
+    pub fn CreatePopupMenu() -> Handle;
+    pub fn AppendMenuW(hMenu: Handle, uFlags: u32, uIDNewItem: usize, lpNewItem: *const u16)
+        -> i32;
+    pub fn TrackPopupMenu(
+        hMenu: Handle,
+        uFlags: u32,
+        x: i32,
+        y: i32,
+        nReserved: i32,
+        hWnd: Hwnd,
+        prcRect: *const Rect,
+    ) -> i32;
+    pub fn DestroyMenu(hMenu: Handle) -> i32;
 }
 
 #[link(name = "gdi32")]

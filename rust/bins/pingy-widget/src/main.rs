@@ -50,7 +50,7 @@ mod app {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use pingy_core::config::JsonTargetLoader;
+    use pingy_core::config::{AppSettings, CloseBehavior, JsonTargetLoader, SettingsStore};
     use pingy_core::health::{global_health, Badge, CardHealth, Tier, Tone, MINI_DOTS_COUNT};
     use pingy_core::models::{PingResult, PortHealth, ServiceCheckResult, Target, TcpProbeResult};
     use pingy_core::probing::{HttpServiceCheck, Pinger, TcpPortProbe};
@@ -132,6 +132,27 @@ mod app {
 
     static VIEW: Mutex<Option<AppView>> = Mutex::new(None);
     static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+
+    // ---- persisted settings (config/settings.json next to the exe) ---------
+
+    static SETTINGS: Mutex<Option<AppSettings>> = Mutex::new(None);
+
+    fn settings() -> AppSettings {
+        SETTINGS.lock().unwrap().clone().unwrap_or_default()
+    }
+
+    /// Mutate + persist. Save failures are swallowed like the C# store did —
+    /// a broken settings file must never take the widget down. Callers clamp
+    /// values themselves; `sanitized()` resets out-of-range to defaults
+    /// rather than clamping (the C# rule), which is not what a wheel step
+    /// wants.
+    fn update_settings(f: impl FnOnce(&mut AppSettings)) {
+        let mut g = SETTINGS.lock().unwrap();
+        let mut s = g.clone().unwrap_or_default();
+        f(&mut s);
+        let _ = SettingsStore::new(None).save(&s);
+        *g = Some(s);
+    }
 
     fn view_snapshot() -> AppView {
         VIEW.lock().unwrap().clone().unwrap_or_default()
@@ -758,6 +779,149 @@ mod app {
         }
     }
 
+    // ---- chrome: layered opacity, tray icon, close behavior ----------------
+
+    fn apply_opacity(hwnd: Hwnd) {
+        let alpha = (settings().opacity.clamp(0.3, 1.0) * 255.0) as u8;
+        unsafe {
+            SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+        }
+    }
+
+    /// Minimal `NOTIFYICONDATAW`: zero it, fill what NIM_ADD/NIM_DELETE read.
+    unsafe fn tray_data(hwnd: Hwnd) -> NotifyIconDataW {
+        let mut d: NotifyIconDataW = std::mem::zeroed();
+        d.cb_size = std::mem::size_of::<NotifyIconDataW>() as u32;
+        d.h_wnd = hwnd;
+        d.u_id = 1;
+        d
+    }
+
+    unsafe fn tray_add(hwnd: Hwnd) {
+        let mut d = tray_data(hwnd);
+        d.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        d.u_callback_message = WM_APP_TRAY;
+        d.h_icon = LoadIconW(0, IDI_APPLICATION);
+        let tip = wide("Pingy — network monitor");
+        d.sz_tip[..tip.len().min(128)].copy_from_slice(&tip[..tip.len().min(128)]);
+        Shell_NotifyIconW(NIM_ADD, &mut d);
+    }
+
+    unsafe fn tray_remove(hwnd: Hwnd) {
+        let mut d = tray_data(hwnd);
+        Shell_NotifyIconW(NIM_DELETE, &mut d);
+    }
+
+    unsafe fn toggle_window_visible(hwnd: Hwnd) {
+        if IsWindowVisible(hwnd) != 0 {
+            ShowWindow(hwnd, SW_HIDE);
+        } else {
+            ShowWindow(hwnd, SW_SHOW);
+            SetForegroundWindow(hwnd);
+        }
+    }
+
+    unsafe fn tray_menu(hwnd: Hwnd) {
+        const CMD_TOGGLE: usize = 1;
+        const CMD_TOPMOST: usize = 2;
+        const CMD_EXIT: usize = 3;
+
+        let menu = CreatePopupMenu();
+        let visible = IsWindowVisible(hwnd) != 0;
+        let toggle_label = wide(if visible { "Hide" } else { "Show" });
+        AppendMenuW(menu, MF_STRING, CMD_TOGGLE, toggle_label.as_ptr());
+        let topmost_flag = if settings().always_on_top {
+            MF_CHECKED
+        } else {
+            0
+        };
+        let topmost_label = wide("Always on top");
+        AppendMenuW(
+            menu,
+            MF_STRING | topmost_flag,
+            CMD_TOPMOST,
+            topmost_label.as_ptr(),
+        );
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        let exit_label = wide("Exit");
+        AppendMenuW(menu, MF_STRING, CMD_EXIT, exit_label.as_ptr());
+
+        // Foreground first, or the menu won't dismiss on an outside click
+        // (the classic Shell_NotifyIcon quirk).
+        SetForegroundWindow(hwnd);
+        let mut pt = Point::default();
+        GetCursorPos(&mut pt);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            ptr::null(),
+        );
+        DestroyMenu(menu);
+
+        match cmd as usize {
+            CMD_TOGGLE => toggle_window_visible(hwnd),
+            CMD_TOPMOST => {
+                let on = !settings().always_on_top;
+                update_settings(|s| s.always_on_top = on);
+                SetWindowPos(
+                    hwnd,
+                    if on { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
+            CMD_EXIT => {
+                DestroyWindow(hwnd);
+            }
+            _ => {}
+        }
+    }
+
+    /// C# `CloseBehavior` parity: `Ask` prompts on first close and remembers
+    /// the pick; afterwards the close button silently does what was chosen
+    /// (the tray menu's Exit always quits).
+    unsafe fn handle_close(hwnd: Hwnd) {
+        match settings().close_behavior {
+            CloseBehavior::MinimizeToTray => {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            CloseBehavior::Exit => {
+                DestroyWindow(hwnd);
+            }
+            CloseBehavior::Ask => {
+                let text = wide(
+                    "Keep Pingy running in the tray?\n\n\
+                     Yes — minimize to tray (remembered)\n\
+                     No — exit (remembered)",
+                );
+                let caption = wide("Pingy");
+                match MessageBoxW(
+                    hwnd,
+                    text.as_ptr(),
+                    caption.as_ptr(),
+                    MB_YESNOCANCEL | MB_ICONQUESTION,
+                ) {
+                    IDYES => {
+                        update_settings(|s| s.close_behavior = CloseBehavior::MinimizeToTray);
+                        ShowWindow(hwnd, SW_HIDE);
+                    }
+                    IDNO => {
+                        update_settings(|s| s.close_behavior = CloseBehavior::Exit);
+                        DestroyWindow(hwnd);
+                    }
+                    _ => {} // Cancel: stay open, keep asking next time
+                }
+            }
+        }
+    }
+
     // ---- window plumbing ---------------------------------------------------
 
     unsafe extern "system" fn wndproc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
@@ -781,7 +945,8 @@ mod app {
                 let old = SelectObject(mem, bmp);
 
                 let dpi = GetDpiForWindow(hwnd);
-                let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+                let dpi_scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+                let scale = dpi_scale * settings().zoom as f32;
                 paint(mem, client, scale);
 
                 BitBlt(
@@ -810,6 +975,87 @@ mod app {
                 0
             }
             WM_ERASEBKGND => 1, // fully painted in WM_PAINT — kills flicker
+            // Frameless: with WS_THICKFRAME the system still wants to dress
+            // the window; claiming the whole rect as client area (return 0)
+            // removes the chrome while keeping interactive resize + shadow.
+            WM_NCCALCSIZE if wparam != 0 => 0,
+            WM_NCHITTEST => {
+                let x = (lparam & 0xFFFF) as u16 as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+                let mut r = Rect::default();
+                GetWindowRect(hwnd, &mut r);
+                let dpi = GetDpiForWindow(hwnd);
+                let m = ((8 * dpi as i32) / 96).max(4); // resize border width
+                let (left, right) = (x < r.left + m, x >= r.right - m);
+                let (top, bottom) = (y < r.top + m, y >= r.bottom - m);
+                if top && left {
+                    return HTTOPLEFT;
+                }
+                if top && right {
+                    return HTTOPRIGHT;
+                }
+                if bottom && left {
+                    return HTBOTTOMLEFT;
+                }
+                if bottom && right {
+                    return HTBOTTOMRIGHT;
+                }
+                if top {
+                    return HTTOP;
+                }
+                if bottom {
+                    return HTBOTTOM;
+                }
+                if left {
+                    return HTLEFT;
+                }
+                if right {
+                    return HTRIGHT;
+                }
+                // The top bar doubles as the drag handle (no title bar).
+                let scale = (dpi as f32 / 96.0) * settings().zoom as f32;
+                if y < r.top + (TOPBAR_H as f32 * scale).round() as i32 {
+                    return HTCAPTION;
+                }
+                HTCLIENT
+            }
+            WM_GETMINMAXINFO => {
+                let mmi = &mut *(lparam as *mut MinMaxInfo);
+                mmi.pt_min_track_size = Point { x: 340, y: 200 };
+                0
+            }
+            WM_MOUSEWHEEL => {
+                let keys = wparam & 0xFFFF;
+                let delta = (((wparam >> 16) & 0xFFFF) as u16 as i16 as i32) / 120;
+                if keys & MK_CONTROL != 0 && delta != 0 {
+                    if keys & MK_SHIFT != 0 {
+                        // Ctrl+Shift+wheel: opacity in 0.05 steps.
+                        let v = (settings().opacity + 0.05 * delta as f64).clamp(0.3, 1.0);
+                        update_settings(|s| s.opacity = v);
+                        apply_opacity(hwnd);
+                    } else {
+                        // Ctrl+wheel: zoom in 0.1 steps.
+                        let v = (settings().zoom + 0.1 * delta as f64).clamp(0.6, 2.0);
+                        update_settings(|s| s.zoom = v);
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                    0
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
+            WM_CLOSE => {
+                handle_close(hwnd);
+                0
+            }
+            WM_APP_TRAY => {
+                match lparam as u32 {
+                    WM_LBUTTONUP => toggle_window_visible(hwnd),
+                    WM_RBUTTONUP => tray_menu(hwnd),
+                    _ => {}
+                }
+                0
+            }
             WM_DPICHANGED => {
                 // lparam -> suggested new window rect at the new DPI.
                 let r = &*(lparam as *const Rect);
@@ -826,6 +1072,7 @@ mod app {
                 0
             }
             WM_DESTROY => {
+                tray_remove(hwnd);
                 MAIN_HWND.store(0, Ordering::Release);
                 PostQuitMessage(0);
                 0
@@ -837,6 +1084,7 @@ mod app {
     pub fn run() {
         unsafe {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            *SETTINGS.lock().unwrap() = Some(SettingsStore::new(None).load());
 
             let hinstance = GetModuleHandleW(ptr::null());
             let class_name = wide("PingyWidget");
@@ -859,11 +1107,18 @@ mod app {
             }
 
             let title = wide("Pingy (Rust)");
+            // Frameless (WM_NCCALCSIZE claims the frame) but WS_THICKFRAME
+            // keeps interactive resize + the DWM shadow; layered for opacity.
+            let topmost = if settings().always_on_top {
+                WS_EX_TOPMOST
+            } else {
+                0
+            };
             let hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_APPWINDOW,
+                topmost | WS_EX_APPWINDOW | WS_EX_LAYERED,
                 class_name.as_ptr(),
                 title.as_ptr(),
-                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                WS_POPUP | WS_THICKFRAME | WS_VISIBLE,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
                 900,
@@ -877,6 +1132,9 @@ mod app {
                 return;
             }
             MAIN_HWND.store(hwnd, Ordering::Release);
+            apply_opacity(hwnd);
+            try_round_corners(hwnd);
+            tray_add(hwnd);
             ShowWindow(hwnd, SW_SHOW);
 
             thread::spawn(worker);
