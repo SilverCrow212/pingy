@@ -197,10 +197,16 @@ outgrows GDI painting.
       tray-restore. Bonus: verifying flushed out a real core bug — the
       lenient JSON reader now strips a leading UTF-8 BOM (C# StreamReader
       parity; PowerShell/Notepad-written configs silently failed before)
-- [ ] Remaining Phase 4 parity: sparkline line chart, sort modes + tag
-      filter, drag-reorder, add/edit/delete dialogs (over the pipe:
-      AddTarget/UpdateTarget/RemoveTarget + Ack/Error plumbing), settings
-      panel UI, mini mode, network-change identity refresh
+- [x] Sparkline + identity refresh (2026-07-18): per-card latency line chart
+      (GDI `Polyline` per `chart_series` run — timeout gaps, isolated-success
+      nubs, min..max Y auto-scale, flat-series mid-band); network-change
+      identity refresh via new `local_host::wait_for_address_change`
+      (`NotifyAddrChange` FFI) + debounced watcher thread. Live-verified by
+      screenshot: jagged internet-target line, flat-with-spike gateway, no
+      line on the dead host
+- [ ] Remaining Phase 4 parity: sort modes + tag filter, drag-reorder,
+      add/edit/delete dialogs (over the pipe: AddTarget/UpdateTarget/
+      RemoveTarget + Ack/Error plumbing), settings panel UI, mini mode
 
 ## ⬜ Not started — Phases 5, 6
 
