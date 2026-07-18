@@ -45,7 +45,7 @@ mod app {
     use std::collections::HashMap;
     use std::fs::{File, OpenOptions};
     use std::ptr;
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
     use std::sync::Mutex;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -113,6 +113,15 @@ mod app {
         info: String,
         chart: Option<ChartSeries>,
         dots: Vec<Option<Tier>>,
+        // Sort/filter inputs (C# TargetStatusViewModel's Label/Host/
+        // StatusSortKey/RttSortKey + Tags). Cards are published in manual
+        // (config) order; the painter applies the selected sort + tag filter
+        // so a click re-sorts instantly instead of waiting a probe round.
+        sort_label: String,
+        sort_host: String,
+        status_key: i32,
+        rtt_key: f64,
+        tags: Vec<String>,
     }
 
     #[derive(Clone)]
@@ -120,6 +129,8 @@ mod app {
         cards: Vec<CardView>,
         tone: Tone,
         status: String,
+        /// Union of tags across all targets, sorted — the filter chip row.
+        chips: Vec<String>,
     }
 
     impl Default for AppView {
@@ -128,9 +139,62 @@ mod app {
                 cards: Vec::new(),
                 tone: Tone::Yellow,
                 status: "starting…".into(),
+                chips: Vec::new(),
             }
         }
     }
+
+    // ---- sort + filter state (UI-owned; painter applies both) --------------
+
+    /// The C# widget's seven `SortChoices`, same order; index 0 = the manual
+    /// default that adds no sort.
+    const SORT_LABELS: [&str; 7] = [
+        "MANUAL ORDER",
+        "LABEL A→Z",
+        "LABEL Z→A",
+        "HOST A→Z",
+        "STATUS (DOWN first)",
+        "LATENCY (HIGH→LOW)",
+        "LATENCY (LOW→HIGH)",
+    ];
+
+    static SORT_MODE: AtomicUsize = AtomicUsize::new(0);
+    static ACTIVE_TAGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    /// The tag-filter predicate (C# `TargetFilter`): no chips selected =
+    /// everything passes; otherwise any tag overlap shows the card.
+    fn passes_filter(card: &CardView, active: &[String]) -> bool {
+        active.is_empty() || card.tags.iter().any(|t| active.contains(t))
+    }
+
+    /// Filtered indices in sorted order. Stable sort, so equal keys keep
+    /// manual order (matches `CollectionView`'s stable `SortDescriptions`).
+    fn visible_order(cards: &[CardView]) -> Vec<usize> {
+        let active = ACTIVE_TAGS.lock().unwrap().clone();
+        let mut idx: Vec<usize> = (0..cards.len())
+            .filter(|&i| passes_filter(&cards[i], &active))
+            .collect();
+        match SORT_MODE.load(Ordering::Relaxed) {
+            1 => idx.sort_by(|&a, &b| cards[a].sort_label.cmp(&cards[b].sort_label)),
+            2 => idx.sort_by(|&a, &b| cards[b].sort_label.cmp(&cards[a].sort_label)),
+            3 => idx.sort_by(|&a, &b| cards[a].sort_host.cmp(&cards[b].sort_host)),
+            4 => idx.sort_by_key(|&i| cards[i].status_key),
+            5 => idx.sort_by(|&a, &b| cards[b].rtt_key.total_cmp(&cards[a].rtt_key)),
+            6 => idx.sort_by(|&a, &b| cards[a].rtt_key.total_cmp(&cards[b].rtt_key)),
+            _ => {} // manual order
+        }
+        idx
+    }
+
+    /// Clickable regions, rebuilt by every paint pass and hit-tested on
+    /// `WM_LBUTTONDOWN`. UI-thread only.
+    #[derive(Clone)]
+    enum HitAction {
+        SortButton,
+        Chip(String),
+    }
+
+    static HIT_REGIONS: Mutex<Vec<(Rect, HitAction)>> = Mutex::new(Vec::new());
 
     static VIEW: Mutex<Option<AppView>> = Mutex::new(None);
     static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -400,8 +464,14 @@ mod app {
                     None => String::new(),
                 };
 
+                let title = target.label.clone().unwrap_or_else(|| target.host.clone());
                 cards.push(CardView {
-                    title: target.label.clone().unwrap_or_else(|| target.host.clone()),
+                    sort_label: title.to_lowercase(),
+                    sort_host: target.host.to_lowercase(),
+                    status_key: badge.status_sort_key(),
+                    rtt_key: card.rtt_sort_key(),
+                    tags: target.tags.clone().unwrap_or_default(),
+                    title,
                     sub,
                     badge,
                     accent: tiers.accent,
@@ -412,6 +482,14 @@ mod app {
                     dots: card.recent_tiers(MINI_DOTS_COUNT),
                 });
             }
+
+            let mut chips: Vec<String> = self
+                .targets
+                .iter()
+                .flat_map(|t| t.tags.as_deref().unwrap_or(&[]).iter().cloned())
+                .collect();
+            chips.sort();
+            chips.dedup();
 
             let g = global_health(&badges);
             AppView {
@@ -424,6 +502,7 @@ mod app {
                     self.interval_seconds,
                     self.source_label()
                 ),
+                chips,
             }
         }
     }
@@ -587,6 +666,8 @@ mod app {
     const GAP: i32 = 12;
     const PAD: i32 = 12;
     const TOPBAR_H: i32 = 40;
+    /// Sort button + tag chip row under the top bar.
+    const TOOLBAR_H: i32 = 30;
     /// Sparkline band inside the card (between the avg/max line and the dot
     /// strip), same 96-dpi units.
     const CHART_TOP: i32 = 106;
@@ -702,6 +783,24 @@ mod app {
             }
         }
 
+        /// Pixel width of `s` in `font` (DT_CALCRECT).
+        fn measure(&self, s: &str, font: Handle) -> i32 {
+            unsafe {
+                let of = SelectObject(self.hdc, font);
+                let w = wide_n(s);
+                let mut r = Rect::default();
+                DrawTextW(
+                    self.hdc,
+                    w.as_ptr(),
+                    w.len() as i32,
+                    &mut r,
+                    DT_CALCRECT | DT_NOPREFIX | DT_SINGLELINE,
+                );
+                SelectObject(self.hdc, of);
+                r.width()
+            }
+        }
+
         fn text(&self, s: &str, mut r: Rect, font: Handle, color: u32, flags: u32) {
             if s.is_empty() {
                 return;
@@ -758,22 +857,69 @@ mod app {
             DT_RIGHT | DT_VCENTER,
         );
 
+        // ---- toolbar: sort button + tag filter chips ----
+        let tb_h = p.sc(TOOLBAR_H);
+        let mut hits: Vec<(Rect, HitAction)> = Vec::new();
+        {
+            let (ct, cb) = (bar_h + p.sc(2), bar_h + tb_h - p.sc(4));
+            let mut cx = pad;
+
+            let sort_text = format!(
+                "SORT: {} ▾",
+                SORT_LABELS[SORT_MODE.load(Ordering::Relaxed).min(SORT_LABELS.len() - 1)]
+            );
+            let bw = p.measure(&sort_text, f_badge) + p.sc(20);
+            let btn = Rect::new(cx, ct, cx + bw, cb);
+            p.round_rect(btn, p.sc(6), CARD_BG, Some(CARD_BORDER));
+            p.text(&sort_text, btn, f_badge, TEXT, DT_CENTER | DT_VCENTER);
+            hits.push((btn, HitAction::SortButton));
+            cx = btn.right + p.sc(10);
+
+            let active = ACTIVE_TAGS.lock().unwrap().clone();
+            for chip in &view.chips {
+                let w = p.measure(chip, f_badge) + p.sc(16);
+                if cx + w > client.right - pad {
+                    break; // chip overflow: drop the rest this frame
+                }
+                let r = Rect::new(cx, ct, cx + w, cb);
+                let selected = active.contains(chip);
+                if selected {
+                    p.round_rect(r, p.sc(10), rgb(0, 240, 255), None);
+                    p.text(chip, r, f_badge, BG, DT_CENTER | DT_VCENTER);
+                } else {
+                    p.round_rect(r, p.sc(10), CARD_BG, Some(CARD_BORDER));
+                    p.text(chip, r, f_badge, DIM, DT_CENTER | DT_VCENTER);
+                }
+                hits.push((r, HitAction::Chip(chip.clone())));
+                cx = r.right + p.sc(6);
+            }
+        }
+        *HIT_REGIONS.lock().unwrap() = hits;
+
         // ---- card grid (wraps to the window width) ----
+        let grid_top = bar_h + tb_h;
         let cw = p.sc(CARD_W);
         let ch = p.sc(CARD_H);
         let gap = p.sc(GAP);
         let cols = ((client.width() - gap) / (cw + gap)).max(1);
 
-        if view.cards.is_empty() {
-            let r = Rect::new(client.left, bar_h, client.right, client.bottom);
-            p.text("no cards yet", r, f_small, DIM, DT_CENTER | DT_VCENTER);
+        let order = visible_order(&view.cards);
+        if order.is_empty() {
+            let msg = if view.cards.is_empty() {
+                "no cards yet"
+            } else {
+                "no cards match the tag filter"
+            };
+            let r = Rect::new(client.left, grid_top, client.right, client.bottom);
+            p.text(msg, r, f_small, DIM, DT_CENTER | DT_VCENTER);
         }
 
-        for (i, card) in view.cards.iter().enumerate() {
-            let col = (i as i32) % cols;
-            let row = (i as i32) / cols;
+        for (slot, &ci) in order.iter().enumerate() {
+            let card = &view.cards[ci];
+            let col = (slot as i32) % cols;
+            let row = (slot as i32) / cols;
             let x = gap + col * (cw + gap);
-            let y = bar_h + gap + row * (ch + gap);
+            let y = grid_top + gap + row * (ch + gap);
 
             // Card body + top accent strip (device accent tier).
             p.round_rect(
@@ -969,6 +1115,49 @@ mod app {
         }
     }
 
+    /// Sort picker: the seven modes as a popup menu anchored under the sort
+    /// button, current mode checked (the C# ComboBox equivalent).
+    unsafe fn sort_menu(hwnd: Hwnd, anchor: Rect) {
+        const CMD_BASE: usize = 100;
+        let menu = CreatePopupMenu();
+        let current = SORT_MODE.load(Ordering::Relaxed);
+        for (i, label) in SORT_LABELS.iter().enumerate() {
+            let flag = if i == current { MF_CHECKED } else { 0 };
+            let text = wide(label);
+            AppendMenuW(menu, MF_STRING | flag, CMD_BASE + i, text.as_ptr());
+        }
+        let mut pt = Point {
+            x: anchor.left,
+            y: anchor.bottom,
+        };
+        ClientToScreen(hwnd, &mut pt);
+        SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            ptr::null(),
+        ) as usize;
+        DestroyMenu(menu);
+        if (CMD_BASE..CMD_BASE + SORT_LABELS.len()).contains(&cmd) {
+            SORT_MODE.store(cmd - CMD_BASE, Ordering::Relaxed);
+            InvalidateRect(hwnd, ptr::null(), 0);
+        }
+    }
+
+    /// Toggle a tag chip in the filter set (C# `TagChipViewModel.IsSelected`).
+    fn toggle_chip(name: &str) {
+        let mut tags = ACTIVE_TAGS.lock().unwrap();
+        if let Some(pos) = tags.iter().position(|t| t == name) {
+            tags.remove(pos);
+        } else {
+            tags.push(name.to_string());
+        }
+    }
+
     /// C# `CloseBehavior` parity: `Ask` prompts on first close and remembers
     /// the pick; afterwards the close button silently does what was chosen
     /// (the tray menu's Exit always quits).
@@ -1128,6 +1317,25 @@ mod app {
                 } else {
                     DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
+            }
+            WM_LBUTTONDOWN => {
+                let x = (lparam & 0xFFFF) as u16 as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+                let hit = HIT_REGIONS
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+                    .map(|(r, a)| (*r, a.clone()));
+                match hit {
+                    Some((r, HitAction::SortButton)) => sort_menu(hwnd, r),
+                    Some((_, HitAction::Chip(name))) => {
+                        toggle_chip(&name);
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                    None => {}
+                }
+                0
             }
             WM_CLOSE => {
                 handle_close(hwnd);
