@@ -32,7 +32,18 @@ u32 LE length prefix + UTF-8 JSON body (e.g. `{"type":"set_interval","interval_s
 then read the reply frame the same way (`{"type":"ack"}`). No Hello required for one-shot
 commands. Useful for triggering `ConfigChanged` broadcasts while watching the widget.
 
+## Driving the UI without real input
+
+PostMessage works for everything the wndproc reads from wparam/lparam:
+`0x0201/0x0200/0x0202` (down/move/up, client coords in lparam `y<<16|x`,
+`wparam=1` for MK_LBUTTON on down/move) simulates clicks and drags; modal
+popup menus (sort picker, tray menu) block in `TrackPopupMenu` — drive them
+with `WScript.Shell SendKeys` (`{DOWN n}{ENTER}`) after the opening click.
+
 ## Gotchas
+
+- Never name a PowerShell helper function `LP` — the built-in `lp` alias
+  (Out-Printer) wins over functions and the calls silently do the wrong thing.
 
 - Killing a backgrounded exe makes its Bash task report "failed with exit code 127" — that's the kill, not a crash.
 - Loopback/gateway pings are ~0 ms; `10.255.255.9` (seeded "Dead Host") gives a reliable DOWN/TimedOut card.
