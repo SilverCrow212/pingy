@@ -111,8 +111,11 @@ pub const WM_GETMINMAXINFO: u32 = 0x0024;
 pub const WM_NCCALCSIZE: u32 = 0x0083;
 pub const WM_NCHITTEST: u32 = 0x0084;
 pub const WM_COMMAND: u32 = 0x0111;
+pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
+pub const WM_CAPTURECHANGED: u32 = 0x0215;
+pub const MK_LBUTTON: usize = 0x0001;
 pub const WM_RBUTTONUP: u32 = 0x0205;
 pub const WM_MOUSEWHEEL: u32 = 0x020A;
 pub const WM_DPICHANGED: u32 = 0x02E0;
@@ -209,6 +212,7 @@ pub const TRANSPARENT: i32 = 1;
 pub const SRCCOPY: u32 = 0x00CC_0020;
 pub const PS_SOLID: i32 = 0;
 pub const NULL_PEN: i32 = 8;
+pub const NULL_BRUSH: i32 = 5;
 pub const DEFAULT_CHARSET: u32 = 1;
 pub const CLEARTYPE_QUALITY: u32 = 5;
 pub const FW_NORMAL: i32 = 400;
@@ -243,6 +247,37 @@ extern "system" {
     pub fn GetModuleHandleW(lpModuleName: *const u16) -> Handle;
     pub fn LoadLibraryW(lpLibFileName: *const u16) -> Handle;
     pub fn GetProcAddress(hModule: Handle, lpProcName: *const u8) -> *const c_void;
+    pub fn PeekNamedPipe(
+        hNamedPipe: Handle,
+        lpBuffer: *mut c_void,
+        nBufferSize: u32,
+        lpBytesRead: *mut u32,
+        lpTotalBytesAvail: *mut u32,
+        lpBytesLeftThisMessage: *mut u32,
+    ) -> i32;
+}
+
+/// Client-side peek: bytes waiting on the pipe without reading them. Same
+/// role as the agent's `pipe::bytes_available` — a pending blocking read
+/// would stall this end's own writes, so the session loop peeks and only
+/// reads when a frame has started arriving.
+pub fn pipe_bytes_available(pipe: &std::fs::File) -> std::io::Result<u32> {
+    use std::os::windows::io::AsRawHandle;
+    let mut avail: u32 = 0;
+    let ok = unsafe {
+        PeekNamedPipe(
+            pipe.as_raw_handle() as Handle,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            &mut avail,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(avail)
 }
 
 #[link(name = "shell32")]
@@ -332,6 +367,8 @@ extern "system" {
     pub fn SetForegroundWindow(hWnd: Hwnd) -> i32;
     pub fn GetCursorPos(lpPoint: *mut Point) -> i32;
     pub fn ClientToScreen(hWnd: Hwnd, lpPoint: *mut Point) -> i32;
+    pub fn SetCapture(hWnd: Hwnd) -> Hwnd;
+    pub fn ReleaseCapture() -> i32;
     pub fn MessageBoxW(hWnd: Hwnd, lpText: *const u16, lpCaption: *const u16, uType: u32) -> i32;
     pub fn LoadIconW(hInstance: Handle, lpIconName: *const u16) -> Handle;
     pub fn CreatePopupMenu() -> Handle;

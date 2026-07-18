@@ -59,7 +59,8 @@ mod app {
     use pingy_core::probing::{HttpServiceCheck, Pinger, TcpPortProbe};
     use pingy_core::util::local_host;
     use pingy_ipc::{
-        read_message, write_message_flush, ClientMessage, ServerMessage, PROTOCOL_VERSION,
+        read_message, try_read_message, write_message_flush, ClientMessage, ServerMessage,
+        PROTOCOL_VERSION,
     };
 
     use crate::win32::*;
@@ -104,6 +105,7 @@ mod app {
 
     #[derive(Clone)]
     struct CardView {
+        id: String,
         title: String,
         sub: String,
         badge: Badge,
@@ -192,9 +194,52 @@ mod app {
     enum HitAction {
         SortButton,
         Chip(String),
+        Card(String),
     }
 
     static HIT_REGIONS: Mutex<Vec<(Rect, HitAction)>> = Mutex::new(Vec::new());
+
+    // ---- drag-reorder state + UI→worker command queue -----------------------
+
+    /// A card drag in progress (UI thread only). Armed on card mouse-down;
+    /// `dragging` flips once the pointer moves past the threshold — which is
+    /// also the moment the sort resets to MANUAL ORDER (the locked C# rule:
+    /// a drag always wins over sort).
+    #[derive(Clone)]
+    struct DragState {
+        id: String,
+        origin: Point,
+        current: Point,
+        dragging: bool,
+    }
+
+    static DRAG: Mutex<Option<DragState>> = Mutex::new(None);
+
+    /// Commands the UI thread queues for the worker (which owns the pipe /
+    /// the config). Drained by the agent session's poll loop and by direct
+    /// mode's sleep ticks.
+    enum UiCommand {
+        Reorder(Vec<String>),
+    }
+
+    static UI_COMMANDS: Mutex<Vec<UiCommand>> = Mutex::new(Vec::new());
+
+    fn drain_commands() -> Vec<UiCommand> {
+        std::mem::take(&mut *UI_COMMANDS.lock().unwrap())
+    }
+
+    /// Grid slot index under a client point, clamped to the card count.
+    /// Mirrors the paint loop's layout math (`TOPBAR_H + TOOLBAR_H` header,
+    /// wrap at the window width).
+    fn grid_slot_at(client: Rect, scale: f32, pt: Point, n: usize) -> usize {
+        let sc = |v: i32| (v as f32 * scale).round() as i32;
+        let grid_top = sc(TOPBAR_H) + sc(TOOLBAR_H);
+        let (cw, ch, gap) = (sc(CARD_W), sc(CARD_H), sc(GAP));
+        let cols = ((client.width() - gap) / (cw + gap)).max(1);
+        let col = ((pt.x - gap).max(0) / (cw + gap)).min(cols - 1);
+        let row = (pt.y - grid_top - gap).max(0) / (ch + gap);
+        ((row * cols + col) as usize).min(n.saturating_sub(1))
+    }
 
     static VIEW: Mutex<Option<AppView>> = Mutex::new(None);
     static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -361,6 +406,12 @@ mod app {
             self.latest_ping.insert(ping.target_id.clone(), ping);
         }
 
+        /// Apply a manual order (list of target ids) to the target list.
+        fn reorder(&mut self, order: &[String]) {
+            self.targets
+                .sort_by_key(|t| order.iter().position(|id| *id == t.id));
+        }
+
         fn record_port(&mut self, target_id: &str, port: u16, health: PortHealth) {
             self.latest_ports
                 .entry(target_id.to_string())
@@ -466,6 +517,7 @@ mod app {
 
                 let title = target.label.clone().unwrap_or_else(|| target.host.clone());
                 cards.push(CardView {
+                    id: target.id.clone(),
                     sort_label: title.to_lowercase(),
                     sort_host: target.host.to_lowercase(),
                     status_key: badge.status_sort_key(),
@@ -547,10 +599,53 @@ mod app {
         }
         let _ = write_message_flush(&mut pipe, &ClientMessage::ProbeNow { target_id: None });
 
-        // The Snapshot queued right behind Welcome arrives here first.
-        while let Ok(msg) = read_message::<_, ServerMessage>(&mut pipe) {
-            model.apply(msg);
-            publish(model.rebuild());
+        // Session loop, same single-owner peek-before-read shape as the
+        // agent's client threads: a parked blocking read would stall our own
+        // writes on this pipe, so drain queued UI commands first, then only
+        // read when a frame has actually started arriving. The Snapshot
+        // queued behind Welcome is the first frame through.
+        let mut next_request_id: u64 = 1;
+        loop {
+            for cmd in drain_commands() {
+                match cmd {
+                    UiCommand::Reorder(order) => {
+                        // Optimistic local apply; the agent's ConfigChanged
+                        // broadcast confirms (or corrects) it.
+                        model.reorder(&order);
+                        let msg = ClientMessage::ReorderTargets {
+                            request_id: Some(next_request_id),
+                            order,
+                        };
+                        next_request_id += 1;
+                        if write_message_flush(&mut pipe, &msg).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+
+            match pipe_bytes_available(&pipe) {
+                Ok(0) => {
+                    thread::sleep(Duration::from_millis(15));
+                    continue;
+                }
+                Ok(_) => {}
+                Err(_) => return,
+            }
+            match try_read_message::<_, ServerMessage>(&mut pipe) {
+                Ok(Some(ServerMessage::Error { .. })) => {
+                    // A command was rejected (e.g. reorder raced a config
+                    // change) — our optimistic state may be wrong; resync.
+                    if write_message_flush(&mut pipe, &ClientMessage::GetSnapshot).is_err() {
+                        return;
+                    }
+                }
+                Ok(Some(msg)) => {
+                    model.apply(msg);
+                    publish(model.rebuild());
+                }
+                Ok(None) | Err(_) => return,
+            }
         }
     }
 
@@ -561,10 +656,12 @@ mod app {
     /// once per fallback entry — in agent mode it comes over the wire instead.
     fn direct_until_pipe(model: &mut Model) -> File {
         model.source = Source::Direct;
-        match JsonTargetLoader::new(None).load() {
+        let loader = JsonTargetLoader::new(None);
+        let mut cfg = match loader.load() {
             Ok(cfg) => {
-                model.set_targets(cfg.targets, cfg.interval_seconds);
+                model.set_targets(cfg.targets.clone(), cfg.interval_seconds);
                 publish(model.rebuild());
+                Some(cfg)
             }
             Err(e) => {
                 // Keep whatever targets the model already has (e.g. from a
@@ -574,8 +671,26 @@ mod app {
                     status: format!("config error: {e} · direct"),
                     ..Default::default()
                 });
+                None
             }
-        }
+        };
+
+        // In direct mode the widget owns the config, so UI commands apply
+        // locally with the same save-first policy as the agent.
+        let mut handle_commands = |model: &mut Model| {
+            for cmd in drain_commands() {
+                match cmd {
+                    UiCommand::Reorder(order) => {
+                        model.reorder(&order);
+                        if let Some(cfg) = cfg.as_mut() {
+                            cfg.targets = model.targets.clone();
+                            let _ = loader.save(cfg);
+                        }
+                        publish(model.rebuild());
+                    }
+                }
+            }
+        };
 
         let pinger = Pinger::new();
         let tcp = TcpPortProbe::new();
@@ -628,10 +743,17 @@ mod app {
                 }
                 publish(model.rebuild());
 
+                // Sleep out the interval in short ticks so a queued UI
+                // command (drag-reorder) applies promptly, not next round.
                 let interval = Duration::from_secs(model.interval_seconds as u64);
-                let elapsed = round_start.elapsed();
-                if elapsed < interval {
-                    thread::sleep(interval - elapsed);
+                let deadline = round_start + interval;
+                loop {
+                    handle_commands(model);
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    thread::sleep((deadline - now).min(Duration::from_millis(100)));
                 }
             }
 
@@ -783,6 +905,19 @@ mod app {
             }
         }
 
+        /// Rounded-rect border only (NULL_BRUSH keeps the interior).
+        fn outline(&self, r: Rect, radius: i32, color: u32, width: i32) {
+            unsafe {
+                let pen = CreatePen(PS_SOLID, width, color);
+                let ob = SelectObject(self.hdc, GetStockObject(NULL_BRUSH));
+                let op = SelectObject(self.hdc, pen);
+                RoundRect(self.hdc, r.left, r.top, r.right, r.bottom, radius, radius);
+                SelectObject(self.hdc, ob);
+                SelectObject(self.hdc, op);
+                DeleteObject(pen);
+            }
+        }
+
         /// Pixel width of `s` in `font` (DT_CALCRECT).
         fn measure(&self, s: &str, font: Handle) -> i32 {
             unsafe {
@@ -894,7 +1029,6 @@ mod app {
                 cx = r.right + p.sc(6);
             }
         }
-        *HIT_REGIONS.lock().unwrap() = hits;
 
         // ---- card grid (wraps to the window width) ----
         let grid_top = bar_h + tb_h;
@@ -920,6 +1054,10 @@ mod app {
             let row = (slot as i32) / cols;
             let x = gap + col * (cw + gap);
             let y = grid_top + gap + row * (ch + gap);
+            hits.push((
+                Rect::new(x, y, x + cw, y + ch),
+                HitAction::Card(card.id.clone()),
+            ));
 
             // Card body + top accent strip (device accent tier).
             p.round_rect(
@@ -998,6 +1136,25 @@ mod app {
                     }
                     p.fill(Rect::new(dx, dy, dx + dot, dy + dot), tier_color(*tier));
                 }
+            }
+        }
+        *HIT_REGIONS.lock().unwrap() = hits;
+
+        // ---- drag-reorder drop indicator ----
+        let drag = DRAG.lock().unwrap().clone();
+        if let Some(d) = drag.filter(|d| d.dragging) {
+            if !order.is_empty() {
+                let drop = grid_slot_at(client, scale, d.current, order.len());
+                let col = (drop as i32) % cols;
+                let row = (drop as i32) / cols;
+                let x = gap + col * (cw + gap);
+                let y = grid_top + gap + row * (ch + gap);
+                p.outline(
+                    Rect::new(x, y, x + cw, y + ch),
+                    p.sc(10),
+                    rgb(0, 240, 255),
+                    p.sc(2).max(2),
+                );
             }
         }
 
@@ -1156,6 +1313,45 @@ mod app {
         } else {
             tags.push(name.to_string());
         }
+    }
+
+    /// Complete a card drag: compute the drop slot, reorder the published
+    /// view for instant feedback, and queue the new order for the worker
+    /// (pipe `ReorderTargets` in agent mode, config save in direct mode).
+    unsafe fn finish_drag(hwnd: Hwnd, id: &str, pt: Point) {
+        let mut client = Rect::default();
+        GetClientRect(hwnd, &mut client);
+        let dpi = GetDpiForWindow(hwnd);
+        let scale = (if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }) * settings().zoom as f32;
+
+        let mut order: Vec<String> = {
+            let v = VIEW.lock().unwrap();
+            match v.as_ref() {
+                Some(view) => view.cards.iter().map(|c| c.id.clone()).collect(),
+                None => return,
+            }
+        };
+        if order.len() < 2 {
+            return;
+        }
+        let drop = grid_slot_at(client, scale, pt, order.len());
+        let Some(from) = order.iter().position(|x| x == id) else {
+            return;
+        };
+        if from != drop {
+            let moved = order.remove(from);
+            order.insert(drop, moved);
+        }
+
+        {
+            let mut v = VIEW.lock().unwrap();
+            if let Some(view) = v.as_mut() {
+                view.cards
+                    .sort_by_key(|c| order.iter().position(|id| *id == c.id));
+            }
+        }
+        UI_COMMANDS.lock().unwrap().push(UiCommand::Reorder(order));
+        InvalidateRect(hwnd, ptr::null(), 0);
     }
 
     /// C# `CloseBehavior` parity: `Ask` prompts on first close and remembers
@@ -1333,8 +1529,63 @@ mod app {
                         toggle_chip(&name);
                         InvalidateRect(hwnd, ptr::null(), 0);
                     }
-                    None => {}
+                    // Arm a potential drag — unless a filter is active
+                    // (C# CanReorder: no dropping into a filtered subset).
+                    Some((_, HitAction::Card(id))) if ACTIVE_TAGS.lock().unwrap().is_empty() => {
+                        let pt = Point { x, y };
+                        *DRAG.lock().unwrap() = Some(DragState {
+                            id,
+                            origin: pt,
+                            current: pt,
+                            dragging: false,
+                        });
+                        SetCapture(hwnd);
+                    }
+                    _ => {}
                 }
+                0
+            }
+            WM_MOUSEMOVE => {
+                let x = (lparam & 0xFFFF) as u16 as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+                let mut armed = DRAG.lock().unwrap();
+                if let Some(d) = armed.as_mut() {
+                    if wparam & MK_LBUTTON == 0 {
+                        *armed = None;
+                        drop(armed);
+                        ReleaseCapture();
+                    } else {
+                        d.current = Point { x, y };
+                        let past_threshold =
+                            (x - d.origin.x).abs() > 6 || (y - d.origin.y).abs() > 6;
+                        if !d.dragging && past_threshold {
+                            d.dragging = true;
+                            // The locked rule: a drag always wins over sort.
+                            SORT_MODE.store(0, Ordering::Relaxed);
+                        }
+                        if d.dragging {
+                            InvalidateRect(hwnd, ptr::null(), 0);
+                        }
+                    }
+                }
+                0
+            }
+            WM_LBUTTONUP => {
+                let state = DRAG.lock().unwrap().take();
+                if state.is_some() {
+                    ReleaseCapture();
+                }
+                if let Some(d) = state.filter(|d| d.dragging) {
+                    let x = (lparam & 0xFFFF) as u16 as i16 as i32;
+                    let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+                    finish_drag(hwnd, &d.id, Point { x, y });
+                }
+                0
+            }
+            WM_CAPTURECHANGED => {
+                // Capture stolen (alt-tab, menu…) — abandon any drag cleanly.
+                *DRAG.lock().unwrap() = None;
+                InvalidateRect(hwnd, ptr::null(), 0);
                 0
             }
             WM_CLOSE => {
