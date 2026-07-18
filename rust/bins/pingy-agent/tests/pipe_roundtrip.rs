@@ -6,6 +6,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,12 +22,13 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 struct TestServer {
     pipe_name: String,
     config_path: PathBuf,
+    agent: Arc<Agent>,
+    /// Signalled when `serve` returns (the shutdown test waits on it).
+    served: mpsc::Receiver<std::io::Result<()>>,
     _dir: PathBuf,
 }
 
-/// Spin up an agent on a unique pipe name + temp config. Threads are left to
-/// die with the test process (accept/probe loops have no shutdown signal yet
-/// — that lands with the SCM service wrapper).
+/// Spin up an agent on a unique pipe name + temp config.
 fn start_server(config_json: &str) -> TestServer {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("pingy-agent-test-{}-{n}", std::process::id()));
@@ -37,15 +39,19 @@ fn start_server(config_json: &str) -> TestServer {
     let pipe_name = format!(r"\\.\pipe\pingy-agent-test-{}-{n}", std::process::id());
     let loader = JsonTargetLoader::with_paths(config_path.clone(), None);
     let agent = Agent::new(loader).unwrap();
+    let (served_tx, served) = mpsc::channel();
     {
+        let agent = agent.clone();
         let name = pipe_name.clone();
         thread::spawn(move || {
-            let _ = serve(agent, &name);
+            let _ = served_tx.send(serve(agent, &name));
         });
     }
     TestServer {
         pipe_name,
         config_path,
+        agent,
+        served,
         _dir: dir,
     }
 }
@@ -238,6 +244,30 @@ fn mutations_ack_persist_and_validate() {
     assert_eq!(on_disk.interval_seconds, 1);
     let ids: Vec<_> = on_disk.targets.iter().map(|t| t.id.as_str()).collect();
     assert_eq!(ids, ["second", "loopback"]);
+}
+
+#[test]
+fn shutdown_unwinds_serve_and_drops_clients() {
+    let srv = start_server(ONE_TARGET);
+    let mut pipe = connect(&srv.pipe_name);
+    hello(&mut pipe); // Welcome
+    let _: ServerMessage = read_message(&mut pipe).unwrap(); // Snapshot
+
+    srv.agent.shutdown();
+
+    // serve() returns Ok — the SCM stop path relies on this unwind.
+    let served = srv
+        .served
+        .recv_timeout(Duration::from_secs(5))
+        .expect("serve did not return within 5s of shutdown");
+    assert!(served.is_ok(), "orderly shutdown must not be an error");
+
+    // The connected client is dropped: reads reach EOF/broken-pipe instead
+    // of blocking (frame-boundary EOF is Ok(None), mid-frame is Err).
+    match pingy_ipc::try_read_message::<_, ServerMessage>(&mut pipe) {
+        Ok(None) | Err(_) => {}
+        Ok(Some(m)) => panic!("expected the connection to close, got {m:?}"),
+    }
 }
 
 #[test]

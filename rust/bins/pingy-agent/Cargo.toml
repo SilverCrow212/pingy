@@ -1,6 +1,6 @@
 [package]
 name = "pingy-agent"
-description = "Pingy agent — owns the probe loop and serves status/config over the named pipe (pingy-ipc contracts). Console-mode host for now; Windows-service wrapper is later Phase 3 work. Zero new deps: hand-rolled kernel32 named-pipe FFI, std threads."
+description = "Pingy agent — owns the probe loop and serves status/config over the named pipe (pingy-ipc contracts). Runs in the console or as a Windows service (install/--service/uninstall). Zero new deps: hand-rolled kernel32 pipe + advapi32 SCM FFI, std threads."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

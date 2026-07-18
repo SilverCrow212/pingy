@@ -27,7 +27,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -76,6 +76,12 @@ pub struct Agent {
     shared: Mutex<Shared>,
     wake: Condvar,
     next_sub_id: AtomicU64,
+    /// Once set, every loop (probe, accept, per-client) winds down; see
+    /// [`Agent::shutdown`]. Never cleared.
+    shutting_down: AtomicBool,
+    /// The pipe name [`serve`] is accepting on — `shutdown` connects a
+    /// throwaway client to it to unblock the pending `ConnectNamedPipe`.
+    serving_pipe: Mutex<Option<String>>,
 }
 
 impl Agent {
@@ -92,7 +98,43 @@ impl Agent {
             }),
             wake: Condvar::new(),
             next_sub_id: AtomicU64::new(1),
+            shutting_down: AtomicBool::new(false),
+            serving_pipe: Mutex::new(None),
         }))
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    /// Begin an orderly stop (the SCM stop path): the probe loop is woken to
+    /// exit, client threads drop their pipes on the next poll tick, and the
+    /// accept loop is unblocked by a throwaway self-connection so [`serve`]
+    /// returns. Idempotent; safe from any thread (the SCM control handler
+    /// calls it).
+    pub fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        // Wake the probe loop out of its inter-round sleep.
+        self.wake.notify_all();
+        // Unblock the accept loop: ConnectNamedPipe only returns when a
+        // client shows up, so be that client for a moment. The accept loop
+        // can be between instances (nothing to open yet) — retry briefly
+        // until the next pending instance appears.
+        let name = self.serving_pipe.lock().unwrap().clone();
+        if let Some(name) = name {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            loop {
+                match std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&name)
+                {
+                    Ok(_) => break,
+                    Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                    Err(_) => break,
+                }
+            }
+        }
     }
 
     pub fn interval_seconds(&self) -> i32 {
@@ -351,6 +393,9 @@ fn probe_loop(agent: Arc<Agent>) {
     let http = HttpServiceCheck::new();
 
     loop {
+        if agent.is_shutting_down() {
+            return;
+        }
         let round_start = Instant::now();
         let (targets, interval_s) = {
             let g = agent.shared.lock().unwrap();
@@ -393,7 +438,7 @@ fn probe_loop(agent: Arc<Agent>) {
         let g = agent.shared.lock().unwrap();
         let (mut g, _) = agent
             .wake
-            .wait_timeout_while(g, remaining, |s| !s.poke)
+            .wait_timeout_while(g, remaining, |s| !s.poke && !agent.is_shutting_down())
             .unwrap();
         g.poke = false;
     }
@@ -406,6 +451,9 @@ fn handle_client(agent: Arc<Agent>, mut pipe: File) {
     let (tx, rx) = mpsc::channel::<ServerMessage>();
 
     'conn: loop {
+        if agent.is_shutting_down() {
+            break;
+        }
         // 1) Push out anything the probe loop / other clients queued for us.
         while let Ok(m) = rx.try_recv() {
             if write_message_flush(&mut pipe, &m).is_err() {
@@ -493,16 +541,27 @@ fn handle_client(agent: Arc<Agent>, mut pipe: File) {
     disconnect(&pipe);
 }
 
-/// Serve the pipe forever: spawn the probe loop, then accept clients and give
-/// each its own thread. Only returns on an accept error.
+/// Serve the pipe: spawn the probe loop, then accept clients and give each
+/// its own thread. Returns `Ok(())` after [`Agent::shutdown`], `Err` only on
+/// an accept error while still meant to be running.
 pub fn serve(agent: Arc<Agent>, pipe_name: &str) -> io::Result<()> {
+    *agent.serving_pipe.lock().unwrap() = Some(pipe_name.to_string());
     {
         let agent = agent.clone();
         thread::spawn(move || probe_loop(agent));
     }
     let listener = PipeListener::new(pipe_name);
     loop {
-        let client = listener.accept()?;
+        let client = match listener.accept() {
+            Ok(c) => c,
+            Err(_) if agent.is_shutting_down() => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if agent.is_shutting_down() {
+            // The connection that woke us is shutdown()'s throwaway client.
+            drop(client);
+            return Ok(());
+        }
         let agent = agent.clone();
         thread::spawn(move || handle_client(agent, client));
     }

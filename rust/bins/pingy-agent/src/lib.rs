@@ -5,3 +5,5 @@
 pub mod pipe;
 #[cfg(windows)]
 pub mod server;
+#[cfg(windows)]
+pub mod service;
