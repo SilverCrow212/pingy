@@ -185,10 +185,22 @@ outgrows GDI painting.
       kill-agent fallback, reconnect, and a second pipe client's
       `set_interval` → `ConfigChanged` reaching the widget live. Verify
       recipe persisted as `rust/.claude/skills/verify`
-- [ ] Remaining Phase 4 parity: frameless/translucent chrome, tray icon +
-      close-prompt, sparkline line chart, sort modes + tag filter, drag-
-      reorder, add/edit/delete dialogs, settings panel (SettingsStore is
-      ported and waiting), mini mode, network-change identity refresh
+- [x] Shell UX slice (2026-07-18): frameless chrome (WS_POPUP+THICKFRAME,
+      `WM_NCCALCSIZE`-claimed frame — edge resize/shadow/Win11 rounded
+      corners kept, top bar = drag handle), layered translucency + zoom from
+      `SettingsStore` (Ctrl+wheel zoom, Ctrl+Shift+wheel opacity, both
+      persisted), tray icon (`Shell_NotifyIconW`; left-click show/hide,
+      right-click menu w/ persisted Always-on-top, Exit), close-behavior
+      parity (Ask→remembered pick / minimize-to-tray / exit). Zero new
+      vendored deps (shell32 ships; DwmSetWindowAttribute resolved at
+      runtime). Live-verified by screenshot incl. hide-to-tray +
+      tray-restore. Bonus: verifying flushed out a real core bug — the
+      lenient JSON reader now strips a leading UTF-8 BOM (C# StreamReader
+      parity; PowerShell/Notepad-written configs silently failed before)
+- [ ] Remaining Phase 4 parity: sparkline line chart, sort modes + tag
+      filter, drag-reorder, add/edit/delete dialogs (over the pipe:
+      AddTarget/UpdateTarget/RemoveTarget + Ack/Error plumbing), settings
+      panel UI, mini mode, network-change identity refresh
 
 ## ⬜ Not started — Phases 5, 6
 
