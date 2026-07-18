@@ -212,10 +212,18 @@ outgrows GDI painting.
       ties). Hit-region plumbing (paint publishes rects, WM_LBUTTONDOWN
       hit-tests) is the base for future card interactions. Live-verified
       by driven clicks + keyboard-driven menu pick
-- [ ] Remaining Phase 4 parity: drag-reorder (resets sort to MANUAL ORDER,
-      disabled while a filter chip is active), add/edit/delete dialogs
-      (over the pipe: AddTarget/UpdateTarget/RemoveTarget + Ack/Error
-      plumbing), settings panel UI, mini mode
+- [x] Drag-reorder (2026-07-18): both locked rules honored (threshold-cross
+      resets sort to MANUAL ORDER; drag refused while a filter chip is
+      active). First widget-side pipe mutation — the agent session became a
+      peek-before-read poll loop (client-side `PeekNamedPipe`) draining a
+      UI→worker command queue; drop = optimistic view+model reorder +
+      `ReorderTargets` (Error reply → `GetSnapshot` resync); direct mode
+      applies the same queue locally with save-first. Live-verified by
+      posted mouse input: view + agent-persisted `targets.json` both
+      reorder; chip-active drag leaves disk untouched
+- [ ] Remaining Phase 4 parity: add/edit/delete dialogs (over the pipe:
+      AddTarget/UpdateTarget/RemoveTarget + Ack/Error plumbing — the
+      command-queue path is now in place), settings panel UI, mini mode
 
 ## ⬜ Not started — Phases 5, 6
 
