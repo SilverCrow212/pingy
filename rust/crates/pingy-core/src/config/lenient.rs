@@ -6,10 +6,14 @@
 //! turning lenient input into strict JSON. ~60 lines beats vendoring `json5`
 //! (air-gap, plan §5).
 
-/// Strip comments and trailing commas, yielding strict JSON.
+/// Strip comments and trailing commas, yielding strict JSON. A leading UTF-8
+/// BOM is dropped too: C# read configs via `StreamReader`, which consumes the
+/// BOM during decoding, so files written by PowerShell 5.1 / older Notepad
+/// parsed fine there — `fs::read_to_string` keeps it and serde rejects it.
 /// Malformed input is passed through best-effort — the JSON parser will
 /// produce the real error message on whatever remains.
 pub fn strip(input: &str) -> String {
+    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
@@ -103,6 +107,16 @@ mod tests {
     fn plain_strict_json_is_unchanged() {
         let s = r#"{"a": [1, 2], "b": "x"}"#;
         assert_eq!(strip(s), s);
+    }
+
+    #[test]
+    fn leading_utf8_bom_is_dropped() {
+        // What PowerShell 5.1's `-Encoding utf8` / older Notepad write.
+        let s = "\u{feff}{\"a\": 1}";
+        assert_eq!(strip(s), "{\"a\": 1}");
+        // Only a *leading* BOM is a BOM; anywhere else it's content.
+        let mid = "{\"a\": \"\u{feff}\"}";
+        assert_eq!(strip(mid), mid);
     }
 
     #[test]
