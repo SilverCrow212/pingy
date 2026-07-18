@@ -204,9 +204,18 @@ outgrows GDI painting.
       (`NotifyAddrChange` FFI) + debounced watcher thread. Live-verified by
       screenshot: jagged internet-target line, flat-with-spike gateway, no
       line on the dead host
-- [ ] Remaining Phase 4 parity: sort modes + tag filter, drag-reorder,
-      add/edit/delete dialogs (over the pipe: AddTarget/UpdateTarget/
-      RemoveTarget + Ack/Error plumbing), settings panel UI, mini mode
+- [x] Sort + filter (2026-07-18): the C# 7 `SortChoices` as a toolbar sort
+      button (popup-menu picker) + multi-select tag chips (OR-match,
+      empty = all; rollup still counts all targets). Cards publish in
+      manual order with sort keys attached; the painter applies filter +
+      sort per frame (instant response, stable sort keeps manual order on
+      ties). Hit-region plumbing (paint publishes rects, WM_LBUTTONDOWN
+      hit-tests) is the base for future card interactions. Live-verified
+      by driven clicks + keyboard-driven menu pick
+- [ ] Remaining Phase 4 parity: drag-reorder (resets sort to MANUAL ORDER,
+      disabled while a filter chip is active), add/edit/delete dialogs
+      (over the pipe: AddTarget/UpdateTarget/RemoveTarget + Ack/Error
+      plumbing), settings panel UI, mini mode
 
 ## ⬜ Not started — Phases 5, 6
 
