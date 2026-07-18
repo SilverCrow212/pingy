@@ -132,6 +132,17 @@ extern "system" {
         adapter_addresses: *mut u8,
         size_pointer: *mut u32,
     ) -> u32;
+    fn NotifyAddrChange(handle: *mut isize, overlapped: *mut core::ffi::c_void) -> u32;
+}
+
+/// Block the calling thread until the local IPv4 address table changes — the
+/// C# widget's `NetworkChange.NetworkAddressChanged` trigger for refreshing
+/// the "this device" identity readout. Returns `false` on error, in which
+/// case the caller should back off rather than spin.
+pub fn wait_for_address_change() -> bool {
+    // Both arguments null = synchronous mode: the call parks in the kernel
+    // until an address is added/removed, then returns NO_ERROR.
+    unsafe { NotifyAddrChange(std::ptr::null_mut(), std::ptr::null_mut()) == 0 }
 }
 
 #[link(name = "kernel32")]

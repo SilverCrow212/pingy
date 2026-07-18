@@ -377,6 +377,7 @@ extern "system" {
         height: i32,
     ) -> i32;
     pub fn Ellipse(hdc: Hdc, left: i32, top: i32, right: i32, bottom: i32) -> i32;
+    pub fn Polyline(hdc: Hdc, apt: *const Point, cpt: i32) -> i32;
     pub fn SetTextColor(hdc: Hdc, color: u32) -> u32;
     pub fn SetBkMode(hdc: Hdc, mode: i32) -> i32;
     pub fn CreateFontW(

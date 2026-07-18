@@ -51,7 +51,10 @@ mod app {
     use std::time::{Duration, Instant};
 
     use pingy_core::config::{AppSettings, CloseBehavior, JsonTargetLoader, SettingsStore};
-    use pingy_core::health::{global_health, Badge, CardHealth, Tier, Tone, MINI_DOTS_COUNT};
+    use pingy_core::health::{
+        global_health, Badge, CardHealth, ChartPoint, ChartSeries, Tier, Tone, MINI_DOTS_COUNT,
+        WINDOW,
+    };
     use pingy_core::models::{PingResult, PortHealth, ServiceCheckResult, Target, TcpProbeResult};
     use pingy_core::probing::{HttpServiceCheck, Pinger, TcpPortProbe};
     use pingy_core::util::local_host;
@@ -108,6 +111,7 @@ mod app {
         overall: Tier,
         rtt: String,
         info: String,
+        chart: Option<ChartSeries>,
         dots: Vec<Option<Tier>>,
     }
 
@@ -116,7 +120,6 @@ mod app {
         cards: Vec<CardView>,
         tone: Tone,
         status: String,
-        identity: String,
     }
 
     impl Default for AppView {
@@ -125,13 +128,45 @@ mod app {
                 cards: Vec::new(),
                 tone: Tone::Yellow,
                 status: "starting…".into(),
-                identity: String::new(),
             }
         }
     }
 
     static VIEW: Mutex<Option<AppView>> = Mutex::new(None);
     static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+
+    // ---- "this device" identity, refreshed on network change ---------------
+
+    static IDENTITY: Mutex<String> = Mutex::new(String::new());
+
+    fn identity_snapshot() -> String {
+        IDENTITY.lock().unwrap().clone()
+    }
+
+    fn refresh_identity() {
+        *IDENTITY.lock().unwrap() = identity_line();
+    }
+
+    /// C# `NetworkChange.NetworkAddressChanged` parity: park until the IPv4
+    /// address table changes, re-derive the identity readout, repaint. The
+    /// debounce sleep coalesces the burst of notifications one reconnect
+    /// fires; on error, back off instead of spinning.
+    fn network_watcher() {
+        loop {
+            if local_host::wait_for_address_change() {
+                thread::sleep(Duration::from_millis(500));
+                refresh_identity();
+                let hwnd = MAIN_HWND.load(Ordering::Acquire);
+                if hwnd != 0 {
+                    unsafe {
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                }
+            } else {
+                thread::sleep(Duration::from_secs(30));
+            }
+        }
+    }
 
     // ---- persisted settings (config/settings.json next to the exe) ---------
 
@@ -212,19 +247,17 @@ mod app {
         hist: HashMap<String, CardHealth>,
         latest_ping: HashMap<String, PingResult>,
         latest_ports: HashMap<String, HashMap<u16, PortHealth>>,
-        identity: String,
         source: Source,
     }
 
     impl Model {
-        fn new(identity: String) -> Self {
+        fn new() -> Self {
             Self {
                 targets: Vec::new(),
                 interval_seconds: 3,
                 hist: HashMap::new(),
                 latest_ping: HashMap::new(),
                 latest_ports: HashMap::new(),
-                identity,
                 source: Source::Direct,
             }
         }
@@ -312,7 +345,6 @@ mod app {
                         "no targets — edit config/targets.json next to the exe · {}",
                         self.source_label()
                     ),
-                    identity: self.identity.clone(),
                     ..Default::default()
                 };
             }
@@ -376,6 +408,7 @@ mod app {
                     overall: tiers.overall,
                     rtt,
                     info,
+                    chart: card.chart_series(),
                     dots: card.recent_tiers(MINI_DOTS_COUNT),
                 });
             }
@@ -391,7 +424,6 @@ mod app {
                     self.interval_seconds,
                     self.source_label()
                 ),
-                identity: self.identity.clone(),
             }
         }
     }
@@ -461,7 +493,6 @@ mod app {
                 publish(AppView {
                     tone: Tone::Magenta,
                     status: format!("config error: {e} · direct"),
-                    identity: model.identity.clone(),
                     ..Default::default()
                 });
             }
@@ -537,7 +568,7 @@ mod app {
     // ---- worker ------------------------------------------------------------
 
     fn worker() {
-        let mut model = Model::new(identity_line());
+        let mut model = Model::new();
         // Prefer the agent from the very first paint if it's already up.
         let mut pipe = try_connect();
         loop {
@@ -552,10 +583,14 @@ mod app {
 
     /// Card geometry in 96-dpi units; scaled at paint time.
     const CARD_W: i32 = 270;
-    const CARD_H: i32 = 132;
+    const CARD_H: i32 = 164;
     const GAP: i32 = 12;
     const PAD: i32 = 12;
     const TOPBAR_H: i32 = 40;
+    /// Sparkline band inside the card (between the avg/max line and the dot
+    /// strip), same 96-dpi units.
+    const CHART_TOP: i32 = 106;
+    const CHART_BOTTOM: i32 = 136;
 
     struct Painter {
         hdc: Hdc,
@@ -629,6 +664,44 @@ mod app {
             }
         }
 
+        /// Success-only latency sparkline (C# `BuildLatencyGeometry` render):
+        /// one polyline per run — timeouts split runs, so they show as true
+        /// gaps — and isolated successes become nubs (small dots) so a single
+        /// good ping between outages stays visible. Y auto-scales to the
+        /// window's min..max (higher latency plots higher); a flat series
+        /// draws mid-band.
+        fn chart(&self, r: Rect, series: &ChartSeries, color: u32) {
+            let span = (WINDOW - 1).max(1) as f32;
+            let range = series.max_ms - series.min_ms;
+            let inset = self.sc(2);
+            let (top, bottom) = (r.top + inset, r.bottom - inset);
+            let map = |pt: &ChartPoint| -> Point {
+                let x = r.left + ((pt.slot as f32 / span) * (r.width() - 1) as f32).round() as i32;
+                let y = if range < 0.5 {
+                    (top + bottom) / 2
+                } else {
+                    let t = ((pt.rtt_ms - series.min_ms) / range) as f32;
+                    bottom - (t * (bottom - top) as f32).round() as i32
+                };
+                Point { x, y }
+            };
+            unsafe {
+                let pen = CreatePen(PS_SOLID, self.sc(1).max(1), color);
+                let op = SelectObject(self.hdc, pen);
+                for run in &series.runs {
+                    if run.len() == 1 {
+                        let pt = map(&run[0]);
+                        self.circle(pt.x, pt.y, self.sc(2).max(2), color);
+                    } else {
+                        let pts: Vec<Point> = run.iter().map(&map).collect();
+                        Polyline(self.hdc, pts.as_ptr(), pts.len() as i32);
+                    }
+                }
+                SelectObject(self.hdc, op);
+                DeleteObject(pen);
+            }
+        }
+
         fn text(&self, s: &str, mut r: Rect, font: Handle, color: u32, flags: u32) {
             if s.is_empty() {
                 return;
@@ -677,7 +750,13 @@ mod app {
             tone_color(view.tone),
             DT_LEFT | DT_VCENTER,
         );
-        p.text(&view.identity, bar, f_small, DIM, DT_RIGHT | DT_VCENTER);
+        p.text(
+            &identity_snapshot(),
+            bar,
+            f_small,
+            DIM,
+            DT_RIGHT | DT_VCENTER,
+        );
 
         // ---- card grid (wraps to the window width) ----
         let cw = p.sc(CARD_W);
@@ -754,6 +833,12 @@ mod app {
             );
             let info_r = Rect::new(left, y + p.sc(88), right, y + p.sc(102));
             p.text(&card.info, info_r, f_small, DIM, DT_LEFT | DT_END_ELLIPSIS);
+
+            // Latency sparkline over the 60-sample window.
+            if let Some(series) = &card.chart {
+                let chart_r = Rect::new(left, y + p.sc(CHART_TOP), right, y + p.sc(CHART_BOTTOM));
+                p.chart(chart_r, series, tier_color(card.accent));
+            }
 
             // 30-dot recent history strip.
             let dot = p.sc(6);
@@ -1085,6 +1170,7 @@ mod app {
         unsafe {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             *SETTINGS.lock().unwrap() = Some(SettingsStore::new(None).load());
+            refresh_identity();
 
             let hinstance = GetModuleHandleW(ptr::null());
             let class_name = wide("PingyWidget");
@@ -1138,6 +1224,7 @@ mod app {
             ShowWindow(hwnd, SW_SHOW);
 
             thread::spawn(worker);
+            thread::spawn(network_watcher);
 
             let mut msg = Msg {
                 hwnd: 0,
