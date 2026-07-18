@@ -1,6 +1,6 @@
 # Rust Port — Progress Checklist
 
-**Branch:** `rust-version` · **Plan:** [rust-port-plan.md](rust-port-plan.md) · **Last updated:** 2026-07-03
+**Branch:** `rust-version` · **Plan:** [rust-port-plan.md](rust-port-plan.md) · **Last updated:** 2026-07-18
 
 Living status tracker for the C# → Rust conversion. Tick items here as they
 land; keep one commit-worthy line per item. The plan doc holds the *why* and
@@ -83,11 +83,84 @@ the phase details — this file only tracks *what's done*.
 **Phase 1 is complete** — `pingy-core` covers models, config, all probes
 (ICMP v4/v6, TCP, HTTP/HTTPS), health rules, and local-host identity.
 
-## ⬜ Not started — Phases 2–6
+## ✅ Done — Phase 2 (`pingy-ipc` contracts)
 
-- [ ] Phase 2: `pingy-ipc` contracts (serde-framed pipe records)
+Greenfield (C# `Pingy.Ipc` was an empty `Class1` placeholder — designed, not
+ported). New crate `rust/crates/pingy-ipc`, added to the workspace; no new
+vendored deps (serde + serde_json + path dep on `pingy-core`), air-gap tree
+unchanged.
+
+- [x] **Message vocabulary** (`messages.rs`): `ClientMessage` (widget→agent:
+      `Hello`, `GetSnapshot`, `Subscribe`/`Unsubscribe`, `AddTarget`/
+      `UpdateTarget`/`RemoveTarget`/`ReorderTargets`/`SetInterval`,
+      `ProbeNow`) and `ServerMessage` (agent→widget: `Welcome`, `Snapshot`,
+      `ConfigChanged`, `PingUpdate`/`PortUpdate`, `Ack`/`Error`). Domain
+      payloads (`Target`, `PingResult`, `PortProbeResult`) reused verbatim
+      from `pingy-core` — no duplicate DTOs. `#[serde(tag = "type",
+      rename_all = "snake_case")]`; optional `request_id` correlates command
+      → ack/error; `ErrorKind` is a typed enum so the widget branches in code
+      not on strings. **Health stays off the wire** — agent streams raw
+      results, each widget derives tiers via its own `CardHealth` (plan:
+      "widget only owns rendering")
+- [x] **Framing** (`frame.rs`): length-prefixed JSON (u32 LE + UTF-8 body)
+      over any `std::io` `Read`/`Write` — synchronous, transport- and
+      runtime-agnostic so pingy-ipc pulls no async dep (Phase 3 agent owns the
+      pipe + tokio wiring). `MAX_FRAME_LEN` 8 MiB guard rejects a bogus length
+      prefix before allocating; `try_read_message` returns `Ok(None)` on a
+      clean frame-boundary EOF vs `UnexpectedEof` on a truncated frame
+- [x] **`PROTOCOL_VERSION = 1`** handshake; wire tags pinned by test so a
+      rename that would break a deployed pair fails CI
+- [x] **12 tests green** (round-trips, tag stability, request_id omission,
+      framing: self-delimiting stream, boundary vs truncated EOF, oversized
+      length, malformed body) · clippy clean · `cargo fmt` clean · offline
+      build verified. Workspace total now **93 tests** (81 core + 12 ipc)
+
+**Phase 2 is complete** — the widget↔agent pipe has its contract; Phase 3
+(`pingy-agent`) implements the server side over a real named pipe.
+
+## 🟨 In progress — Phase 4 (`pingy-widget` UI), first slice 2026-07-18
+
+**Toolkit decision:** neither Slint nor egui — both would add hundreds of
+vendored crates and their `windows-sys` versions risk the windows-gnu dlltool
+gap. The shell is **hand-rolled Win32/GDI FFI** (`libuser32.a`/`libgdi32.a`
+ship with the toolchain), the same pattern as the icmp/schannel/local_host
+probes: zero new vendored deps. Revisit with an ADR only if the widget
+outgrows GDI painting.
+
+- [x] `rust/bins/pingy-widget` — native window, **grid of live target cards**
+      (wraps to window width): label/host+ports line, UP/NO PING/DOWN badge,
+      tier-colored latency + accent strip, overall-rollup dot, avg/max,
+      30-dot history strip; top bar with global rollup (`ALL UP`/`DEGRADED
+      n/m`) + local-device identity. Direct-probe mode (parallel fan-out
+      worker → mutex view → `WM_APP_REFRESH`), exe-relative config, per-
+      monitor-v2 DPI aware, double-buffered painting, topmost. Verified live
+      by screenshot (UP/DOWN/HTTPS-check cards + DEGRADED rollup all correct)
+- [x] Console demo: `pingy-core/examples/monitor.rs` — same probe+health loop
+      in the terminal (`cargo run --example monitor -- --help`)
+- [ ] Remaining Phase 4 parity: frameless/translucent chrome, tray icon +
+      close-prompt, sparkline line chart, sort modes + tag filter, drag-
+      reorder, add/edit/delete dialogs, settings panel, mini mode,
+      network-change identity refresh
+
+## ⬜ Not started — Phases 3, 5, 6
+
 - [ ] Phase 3: `pingy-agent` (Windows service, probe loop moves here)
-- [ ] Phase 4: `pingy-widget` UI rewrite (pre-spike gate: frameless +
-      translucent + topmost + drag + tray in Slint, else egui)
 - [ ] Phase 5: `pingy-doctor` CLI stub
 - [ ] Phase 6: cutover & packaging (portable layout, retire `client/`)
+
+## 🔶 New feature — Network Map scenario canvas (plan §9, added 2026-07-18)
+
+- [x] Router inventory extracted from `Wifi Routers update me.xlsx`
+      (sheet " Wifi Router List (NEW)", name = SSID column): 207 routers,
+      credentials columns excluded, building/floor inferred from location text
+- [x] n8n-style node-canvas prototype shipped: `prototypes/network-map.html`
+      (self-contained, air-gap-clean; scenarios per building/floor, drag-to-
+      connect wires, details panel with floor reassignment, localStorage
+      layout, JSON export)
+- [ ] Curate floor assignments in the prototype (~113 routers have no floor
+      hint in the spreadsheet) and export the reviewed scenario JSON
+- [ ] `pingy-core`: `scenarios.json` schema + loader (snake_case, atomic
+      write, tests) fed by the exported JSON
+- [ ] Widget: scenario picker (cheap, delivers "pick floor → ping my
+      router's LAN gateway"), then node canvas as a custom-paint view
+      (shares Phase 4 toolkit pre-spike outcome)

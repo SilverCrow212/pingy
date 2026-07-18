@@ -1,6 +1,6 @@
 # Rust Port Plan — `pingy-windows`
 
-**Status:** Phase 1 in progress · **Branch:** `rust-version` · **Author:** planning pass 2026-07-02
+**Status:** Phases 1–2 complete; Phase 3 next · **Branch:** `rust-version` · **Author:** planning pass 2026-07-02
 
 > **Progress tracking** lives in [rust-port-checklist.md](rust-port-checklist.md)
 > — tick items there as they land; this doc holds the why and the phase details.
@@ -268,3 +268,67 @@ rust/crates/pingy-core (models + HostNormalizer + tests)
 ```
 
 Then iterate Phase 1 to parity before touching the GUI.
+
+---
+
+## 9. Network Map — scenario canvas (NEW feature, added 2026-07-18)
+
+**Not part of C# parity** — this is new product scope layered on top of the
+port: an n8n-style node-based canvas where each **scenario = one floor of one
+building**, router nodes live on the canvas, and the user draws a connection
+from a "This Device" node to a specific router to model / drive which router
+they're on.
+
+### Data source
+
+`Wifi Routers update me.xlsx` (repo root), sheet **" Wifi Router List (NEW)"**.
+Column mapping: A=Location, **B=SSID (Wifi Name) → the router's display
+name**, F=WAN, H=LAN gateway, I=Wifi MAC, J=Brand/Model. Columns C/D/E are
+**credentials and must never be copied** into generated data, config, or UI.
+Extraction (2026-07-18): **207 usable routers** after dropping empty rows,
+"For IP Phone" reservations, and exact Location+SSID duplicates.
+
+Buildings seen in the data: Main Hospital, OPD Building, Flavier Building,
+Cancer Center, Psychiatry Complex, ODTRC, IDB, Grounds & Cottages. Floor is
+inferred from free-text location (e.g. "Main bldg 2nd fl", "SPR 3F",
+"IDB Basement"); ~113 routers have no floor hint and land in
+"Ground / Unspecified" — the UI must support manual reassignment, and the
+curated result is exported as JSON so the spreadsheet guesswork happens once.
+
+### Prototype (done)
+
+`prototypes/network-map.html` — a **self-contained, dependency-free HTML file**
+(air-gap-clean, open directly in a browser) with the 207 routers embedded:
+
+- Sidebar of scenarios grouped building → floor, with router counts.
+- n8n-style canvas per scenario: dot grid, pan/zoom, draggable nodes, bezier
+  wires with animated dashes; drag port→port to connect, click a wire to
+  disconnect; "This Device" source node per scenario.
+- Details panel per router (name, location, LAN/WAN, MAC, brand) with
+  building/floor reassignment selects.
+- Search across scenarios + node highlighting; layout persisted to
+  `localStorage`; **Export JSON** producing the scenario/connection document.
+
+The prototype is the UX spec for the eventual Rust implementation — iterate on
+it (cheap) before committing Slint/egui work (expensive).
+
+### How it feeds pingy
+
+- The exported scenario JSON becomes a `scenarios.json` config next to
+  `targets.json` (same snake_case + atomic-write rules, schema in
+  `pingy-core`).
+- Selecting a scenario + connected router seeds probe targets: the router's
+  **LAN gateway IP** (and later its WAN hop) becomes an ICMP target, so the
+  widget answers "is *my current* router healthy" per floor.
+- Longer term the canvas is a widget view (Phase 4 toolkit): node canvas =
+  custom-drawn surface — same custom-paint muscle as the sparklines, so it
+  shares the Phase 4 pre-spike outcome.
+
+### Sequencing
+
+1. ✅ Extract + sanitize inventory; ship HTML prototype (2026-07-18).
+2. Curate floor assignments in the prototype; export the JSON once reviewed.
+3. `pingy-core`: `scenarios.json` schema (serde) + loader tests.
+4. Widget (post-Phase-4 shell): scenario picker first (list UI, cheap), node
+   canvas second (custom paint, expensive) — the picker alone already delivers
+   "pick my floor → ping my router".
