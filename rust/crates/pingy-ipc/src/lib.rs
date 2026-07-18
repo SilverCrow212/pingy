@@ -17,6 +17,11 @@
 pub mod frame;
 pub mod messages;
 
+/// Well-known name of the agent's named pipe. Part of the contract (both
+/// processes must agree on it); the transport code that opens/serves it lives
+/// in the agent and widget, not here.
+pub const PIPE_NAME: &str = r"\\.\pipe\pingy-agent";
+
 pub use frame::{
     read_message, try_read_message, write_message, write_message_flush, MAX_FRAME_LEN,
 };
