@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/pingy-core", "crates/pingy-ipc"]
+members = ["crates/pingy-core", "crates/pingy-ipc", "bins/pingy-widget"]
 
 # Shared metadata for all crates in the workspace.
 [workspace.package]

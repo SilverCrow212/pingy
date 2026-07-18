@@ -1,0 +1,10 @@
+[package]
+name = "pingy-widget"
+description = "Pingy desktop widget — grid of live target cards. Hand-rolled Win32/GDI shell (user32/gdi32 ship with the GNU toolchain): zero new vendored deps, same FFI discipline as the icmp/schannel probes."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pingy-core = { workspace = true }
