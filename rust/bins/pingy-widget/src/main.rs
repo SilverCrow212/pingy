@@ -33,6 +33,14 @@ fn main() {
 }
 
 #[cfg(windows)]
+mod dialog;
+#[cfg(windows)]
+mod form;
+#[cfg(windows)]
+mod map;
+#[cfg(windows)]
+mod paint;
+#[cfg(windows)]
 mod win32;
 
 #[cfg(windows)]
@@ -45,15 +53,15 @@ mod app {
     use std::collections::HashMap;
     use std::fs::{File, OpenOptions};
     use std::ptr;
-    use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
     use std::sync::Mutex;
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use pingy_core::config::scenarios::{ScenarioSet, ScenarioStore};
     use pingy_core::config::{AppSettings, CloseBehavior, JsonTargetLoader, SettingsStore};
     use pingy_core::health::{
-        global_health, Badge, CardHealth, ChartPoint, ChartSeries, Tier, Tone, MINI_DOTS_COUNT,
-        WINDOW,
+        global_health, Badge, CardHealth, ChartSeries, Tier, Tone, MINI_DOTS_COUNT,
     };
     use pingy_core::models::{PingResult, PortHealth, ServiceCheckResult, Target, TcpProbeResult};
     use pingy_core::probing::{HttpServiceCheck, Pinger, TcpPortProbe};
@@ -63,43 +71,13 @@ mod app {
         PROTOCOL_VERSION,
     };
 
+    use crate::dialog;
+    use crate::form::{self, TargetForm};
+    use crate::map::{self, HostStatus};
+    use crate::paint::*;
     use crate::win32::*;
 
     const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
-
-    // ---- palette (C# widget dark theme; tier colors from health.rs docs) ----
-    const BG: u32 = rgb(10, 13, 23);
-    const CARD_BG: u32 = rgb(17, 23, 38);
-    const CARD_BORDER: u32 = rgb(35, 45, 68);
-    const TEXT: u32 = rgb(228, 233, 242);
-    const DIM: u32 = rgb(139, 151, 175);
-
-    fn tier_color(t: Tier) -> u32 {
-        match t {
-            Tier::Lan => rgb(0, 240, 255),
-            Tier::Good => rgb(34, 197, 94),
-            Tier::Fair | Tier::Unknown => rgb(255, 230, 0),
-            Tier::Poor => rgb(255, 140, 0),
-            Tier::Bad | Tier::Fail => rgb(255, 46, 99),
-        }
-    }
-
-    fn badge_color(b: Badge) -> u32 {
-        match b {
-            Badge::Up => rgb(34, 197, 94),
-            Badge::NoPing => rgb(255, 230, 0),
-            Badge::Down => rgb(255, 46, 99),
-            Badge::Init => DIM,
-        }
-    }
-
-    fn tone_color(t: Tone) -> u32 {
-        match t {
-            Tone::Cyan => rgb(0, 240, 255),
-            Tone::Yellow => rgb(255, 230, 0),
-            Tone::Magenta => rgb(255, 46, 153),
-        }
-    }
 
     // ---- view state published by the worker, painted by the UI thread ------
 
@@ -163,6 +141,27 @@ mod app {
     static SORT_MODE: AtomicUsize = AtomicUsize::new(0);
     static ACTIVE_TAGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+    // ---- network-map view --------------------------------------------------
+
+    /// Which view the window is showing. The card grid stays the default —
+    /// the map is an additional view, not a replacement.
+    static MAP_MODE: AtomicBool = AtomicBool::new(false);
+    /// Index into `ScenarioSet::scenarios`; clamped by `map::selected`.
+    static MAP_INDEX: AtomicUsize = AtomicUsize::new(0);
+    /// Loaded once and cached — scenarios are externally curated and change
+    /// only when someone drops in a new export, never during a probe round.
+    static SCENARIOS: Mutex<Option<ScenarioSet>> = Mutex::new(None);
+
+    fn scenarios() -> ScenarioSet {
+        let mut slot = SCENARIOS.lock().unwrap();
+        if slot.is_none() {
+            // A missing file is not an error: scenarios are optional and
+            // externally curated, so an absent one means "no map yet".
+            *slot = Some(ScenarioStore::new(None).load_or_default());
+        }
+        slot.clone().unwrap_or_default()
+    }
+
     /// The tag-filter predicate (C# `TargetFilter`): no chips selected =
     /// everything passes; otherwise any tag overlap shows the card.
     fn passes_filter(card: &CardView, active: &[String]) -> bool {
@@ -193,8 +192,13 @@ mod app {
     #[derive(Clone)]
     enum HitAction {
         SortButton,
+        AddButton,
         Chip(String),
         Card(String),
+        /// Switch between the card grid and the network map.
+        ToggleView,
+        /// Advance to the next scenario (building/floor) in the map view.
+        NextScenario,
     }
 
     static HIT_REGIONS: Mutex<Vec<(Rect, HitAction)>> = Mutex::new(Vec::new());
@@ -220,12 +224,41 @@ mod app {
     /// mode's sleep ticks.
     enum UiCommand {
         Reorder(Vec<String>),
+        Add(Target),
+        Update(Target),
+        Remove(String),
     }
 
     static UI_COMMANDS: Mutex<Vec<UiCommand>> = Mutex::new(Vec::new());
 
     fn drain_commands() -> Vec<UiCommand> {
         std::mem::take(&mut *UI_COMMANDS.lock().unwrap())
+    }
+
+    fn queue_command(cmd: UiCommand) {
+        UI_COMMANDS.lock().unwrap().push(cmd);
+    }
+
+    /// A one-off message shown in the status bar instead of the rollup —
+    /// currently only a rejected mutation. Cleared once it has been shown for
+    /// `NOTICE_TTL`, so a transient failure doesn't pin the status line.
+    static NOTICE: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+    const NOTICE_TTL: Duration = Duration::from_secs(8);
+
+    fn set_notice(text: String) {
+        *NOTICE.lock().unwrap() = Some((text, Instant::now()));
+    }
+
+    fn take_notice() -> Option<String> {
+        let mut slot = NOTICE.lock().unwrap();
+        match slot.as_ref() {
+            Some((_, at)) if at.elapsed() >= NOTICE_TTL => {
+                *slot = None;
+                None
+            }
+            Some((text, _)) => Some(text.clone()),
+            None => None,
+        }
     }
 
     /// Grid slot index under a client point, clamped to the card count.
@@ -244,16 +277,38 @@ mod app {
     static VIEW: Mutex<Option<AppView>> = Mutex::new(None);
     static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 
+    /// The targets behind the current view, for the UI thread to seed the edit
+    /// dialog and to slug new ids against. `AppView` deliberately carries only
+    /// render-ready strings, and it is cloned on every paint — putting the
+    /// full config here keeps that cheap. Written by `Model::rebuild`, the one
+    /// funnel every publish passes through.
+    static TARGETS: Mutex<Vec<Target>> = Mutex::new(Vec::new());
+
+    fn targets_snapshot() -> Vec<Target> {
+        TARGETS.lock().unwrap().clone()
+    }
+
     // ---- "this device" identity, refreshed on network change ---------------
 
     static IDENTITY: Mutex<String> = Mutex::new(String::new());
+    /// The structured form behind `IDENTITY`. The map needs the prefix length
+    /// to decide whether a router is even routable from here, and it must
+    /// track network changes: walking to another floor's wifi changes which
+    /// routers we can legitimately claim anything about.
+    static LOCAL_HOST: Mutex<Option<local_host::LocalHostInfo>> = Mutex::new(None);
 
     fn identity_snapshot() -> String {
         IDENTITY.lock().unwrap().clone()
     }
 
+    fn local_host_snapshot() -> Option<local_host::LocalHostInfo> {
+        LOCAL_HOST.lock().unwrap().clone()
+    }
+
     fn refresh_identity() {
-        *IDENTITY.lock().unwrap() = identity_line();
+        let info = local_host::describe();
+        *IDENTITY.lock().unwrap() = identity_line(&info);
+        *LOCAL_HOST.lock().unwrap() = Some(info);
     }
 
     /// C# `NetworkChange.NetworkAddressChanged` parity: park until the IPv4
@@ -306,6 +361,9 @@ mod app {
         *VIEW.lock().unwrap() = Some(view);
         let hwnd = MAIN_HWND.load(Ordering::Acquire);
         if hwnd != 0 {
+            if IN_PROMPT.load(Ordering::SeqCst) {
+                dbg_log("  publish() from worker while prompt is up");
+            }
             unsafe {
                 PostMessageW(hwnd, WM_APP_REFRESH, 0, 0);
                 InvalidateRect(hwnd, ptr::null(), 0);
@@ -325,8 +383,7 @@ mod app {
         }
     }
 
-    fn identity_line() -> String {
-        let info = local_host::describe();
+    fn identity_line(info: &local_host::LocalHostInfo) -> String {
         let mut s = info.device_name.clone();
         if let Some(cidr) = info.cidr() {
             s.push_str(" · ");
@@ -379,14 +436,27 @@ mod app {
         }
 
         fn set_targets(&mut self, targets: Vec<Target>, interval_seconds: i32) {
+            // Keep history only for ids that survive *and* still point at the
+            // same host. A re-pointed target is a different network entity, so
+            // carrying its samples forward would plot latency that host never
+            // had (C# `UpdateTargetAsync`'s host-changed reset) — and this
+            // catches the edit whichever side made it, ours or the agent's.
+            let keep = |id: &String| {
+                targets.iter().any(|t| {
+                    &t.id == id
+                        && self
+                            .targets
+                            .iter()
+                            .find(|old| &old.id == id)
+                            .is_none_or(|old| old.host.eq_ignore_ascii_case(&t.host))
+                })
+            };
+            self.hist.retain(|id, _| keep(id));
+            self.latest_ping.retain(|id, _| keep(id));
+            self.latest_ports.retain(|id, _| keep(id));
+
             self.targets = targets;
             self.interval_seconds = interval_seconds.max(1);
-            self.hist
-                .retain(|id, _| self.targets.iter().any(|t| &t.id == id));
-            self.latest_ping
-                .retain(|id, _| self.targets.iter().any(|t| &t.id == id));
-            self.latest_ports
-                .retain(|id, _| self.targets.iter().any(|t| &t.id == id));
         }
 
         /// Fold a ping into the health history. Dedupe by the probe's `at`
@@ -410,6 +480,28 @@ mod app {
         fn reorder(&mut self, order: &[String]) {
             self.targets
                 .sort_by_key(|t| order.iter().position(|id| *id == t.id));
+        }
+
+        /// Apply a config mutation locally — direct mode's equivalent of the
+        /// agent's `mutate`. In agent mode the same edit comes back as a
+        /// `ConfigChanged` broadcast instead, so this is not called there.
+        /// Routing every change through `set_targets` keeps one owner of the
+        /// history-pruning rules.
+        fn mutate(&mut self, cmd: &UiCommand) {
+            let mut targets = self.targets.clone();
+            match cmd {
+                UiCommand::Reorder(order) => {
+                    targets.sort_by_key(|t| order.iter().position(|id| *id == t.id))
+                }
+                UiCommand::Add(target) => targets.push(target.clone()),
+                UiCommand::Update(target) => {
+                    if let Some(slot) = targets.iter_mut().find(|t| t.id == target.id) {
+                        *slot = target.clone();
+                    }
+                }
+                UiCommand::Remove(id) => targets.retain(|t| &t.id != id),
+            }
+            self.set_targets(targets, self.interval_seconds);
         }
 
         fn record_port(&mut self, target_id: &str, port: u16, health: PortHealth) {
@@ -453,13 +545,15 @@ mod app {
         /// C# widget; ports not yet probed this session get no ✓/!/✗ mark and
         /// don't count against health).
         fn rebuild(&self) -> AppView {
+            *TARGETS.lock().unwrap() = self.targets.clone();
+
             if self.targets.is_empty() {
                 return AppView {
                     tone: Tone::Yellow,
-                    status: format!(
-                        "no targets — edit config/targets.json next to the exe · {}",
-                        self.source_label()
-                    ),
+                    status: match take_notice() {
+                        Some(notice) => notice,
+                        None => format!("no targets · {}", self.source_label()),
+                    },
                     ..Default::default()
                 };
             }
@@ -544,16 +638,23 @@ mod app {
             chips.dedup();
 
             let g = global_health(&badges);
+            let (tone, status) = match take_notice() {
+                Some(notice) => (Tone::Magenta, notice),
+                None => (
+                    g.tone,
+                    format!(
+                        "{} · {} targets · every {}s · {}",
+                        g.label,
+                        self.targets.len(),
+                        self.interval_seconds,
+                        self.source_label()
+                    ),
+                ),
+            };
             AppView {
                 cards,
-                tone: g.tone,
-                status: format!(
-                    "{} · {} targets · every {}s · {}",
-                    g.label,
-                    self.targets.len(),
-                    self.interval_seconds,
-                    self.source_label()
-                ),
+                tone,
+                status,
                 chips,
             }
         }
@@ -607,20 +708,29 @@ mod app {
         let mut next_request_id: u64 = 1;
         loop {
             for cmd in drain_commands() {
-                match cmd {
+                let request_id = Some(next_request_id);
+                next_request_id += 1;
+                let msg = match cmd {
                     UiCommand::Reorder(order) => {
-                        // Optimistic local apply; the agent's ConfigChanged
-                        // broadcast confirms (or corrects) it.
+                        // Reorder alone applies optimistically: a drag must
+                        // not visibly snap back for a pipe round trip. The
+                        // add/edit/delete edits are rarer and already feel
+                        // like a commit, so they wait for the agent's
+                        // ConfigChanged — that keeps the widget from ever
+                        // showing a target the agent rejected.
                         model.reorder(&order);
-                        let msg = ClientMessage::ReorderTargets {
-                            request_id: Some(next_request_id),
-                            order,
-                        };
-                        next_request_id += 1;
-                        if write_message_flush(&mut pipe, &msg).is_err() {
-                            return;
-                        }
+                        publish(model.rebuild());
+                        ClientMessage::ReorderTargets { request_id, order }
                     }
+                    UiCommand::Add(target) => ClientMessage::AddTarget { request_id, target },
+                    UiCommand::Update(target) => ClientMessage::UpdateTarget { request_id, target },
+                    UiCommand::Remove(target_id) => ClientMessage::RemoveTarget {
+                        request_id,
+                        target_id,
+                    },
+                };
+                if write_message_flush(&mut pipe, &msg).is_err() {
+                    return;
                 }
             }
 
@@ -633,9 +743,12 @@ mod app {
                 Err(_) => return,
             }
             match try_read_message::<_, ServerMessage>(&mut pipe) {
-                Ok(Some(ServerMessage::Error { .. })) => {
-                    // A command was rejected (e.g. reorder raced a config
-                    // change) — our optimistic state may be wrong; resync.
+                Ok(Some(ServerMessage::Error { kind, message, .. })) => {
+                    // A command was rejected (e.g. an edit raced a config
+                    // change) — say so, then resync, since any optimistic
+                    // state we applied may now be wrong.
+                    set_notice(format!("agent rejected the change ({kind:?}): {message}"));
+                    publish(model.rebuild());
                     if write_message_flush(&mut pipe, &ClientMessage::GetSnapshot).is_err() {
                         return;
                     }
@@ -676,19 +789,31 @@ mod app {
         };
 
         // In direct mode the widget owns the config, so UI commands apply
-        // locally with the same save-first policy as the agent.
+        // locally with the same save-first policy as the agent: persist, and
+        // only keep the change in the view if it reached disk — otherwise the
+        // grid would show a target that vanishes on the next restart.
         let mut handle_commands = |model: &mut Model| {
             for cmd in drain_commands() {
-                match cmd {
-                    UiCommand::Reorder(order) => {
-                        model.reorder(&order);
-                        if let Some(cfg) = cfg.as_mut() {
-                            cfg.targets = model.targets.clone();
-                            let _ = loader.save(cfg);
+                let before = model.targets.clone();
+                model.mutate(&cmd);
+                match cfg.as_mut() {
+                    Some(cfg) => {
+                        cfg.targets = model.targets.clone();
+                        if let Err(e) = loader.save(cfg) {
+                            set_notice(format!("could not save targets.json: {e}"));
+                            cfg.targets = before.clone();
+                            model.set_targets(before, model.interval_seconds);
                         }
-                        publish(model.rebuild());
+                    }
+                    // The config never loaded, so there is nothing to write
+                    // into — roll back rather than show an edit that only
+                    // exists until the next restart.
+                    None => {
+                        set_notice("config not loaded — edit not saved".into());
+                        model.set_targets(before, model.interval_seconds);
                     }
                 }
+                publish(model.rebuild());
             }
         };
 
@@ -698,9 +823,16 @@ mod app {
 
         loop {
             if model.targets.is_empty() {
-                // Nothing to probe; just watch for the agent (which may have
-                // config of its own) at a gentle cadence.
-                thread::sleep(Duration::from_secs(2));
+                // Nothing to probe; watch for the agent (which may have config
+                // of its own) at a gentle cadence — but still drain commands,
+                // or adding the very first target would never take effect.
+                for _ in 0..20 {
+                    handle_commands(model);
+                    if !model.targets.is_empty() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
             } else {
                 let round_start = Instant::now();
                 let targets = model.targets.clone();
@@ -795,167 +927,6 @@ mod app {
     const CHART_TOP: i32 = 106;
     const CHART_BOTTOM: i32 = 136;
 
-    struct Painter {
-        hdc: Hdc,
-        scale: f32,
-    }
-
-    impl Painter {
-        fn sc(&self, v: i32) -> i32 {
-            (v as f32 * self.scale).round() as i32
-        }
-
-        fn font(&self, height: i32, weight: i32) -> Handle {
-            let face = wide("Segoe UI");
-            unsafe {
-                CreateFontW(
-                    -self.sc(height),
-                    0,
-                    0,
-                    0,
-                    weight,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET,
-                    0,
-                    0,
-                    CLEARTYPE_QUALITY,
-                    0,
-                    face.as_ptr(),
-                )
-            }
-        }
-
-        fn fill(&self, r: Rect, color: u32) {
-            unsafe {
-                let b = CreateSolidBrush(color);
-                FillRect(self.hdc, &r, b);
-                DeleteObject(b);
-            }
-        }
-
-        fn round_rect(&self, r: Rect, radius: i32, fill: u32, border: Option<u32>) {
-            unsafe {
-                let brush = CreateSolidBrush(fill);
-                let pen = match border {
-                    Some(c) => CreatePen(PS_SOLID, 1, c),
-                    None => GetStockObject(NULL_PEN),
-                };
-                let ob = SelectObject(self.hdc, brush);
-                let op = SelectObject(self.hdc, pen);
-                RoundRect(self.hdc, r.left, r.top, r.right, r.bottom, radius, radius);
-                SelectObject(self.hdc, ob);
-                SelectObject(self.hdc, op);
-                DeleteObject(brush);
-                if border.is_some() {
-                    DeleteObject(pen);
-                }
-            }
-        }
-
-        fn circle(&self, cx: i32, cy: i32, radius: i32, color: u32) {
-            unsafe {
-                let brush = CreateSolidBrush(color);
-                let pen = GetStockObject(NULL_PEN);
-                let ob = SelectObject(self.hdc, brush);
-                let op = SelectObject(self.hdc, pen);
-                Ellipse(self.hdc, cx - radius, cy - radius, cx + radius, cy + radius);
-                SelectObject(self.hdc, ob);
-                SelectObject(self.hdc, op);
-                DeleteObject(brush);
-            }
-        }
-
-        /// Success-only latency sparkline (C# `BuildLatencyGeometry` render):
-        /// one polyline per run — timeouts split runs, so they show as true
-        /// gaps — and isolated successes become nubs (small dots) so a single
-        /// good ping between outages stays visible. Y auto-scales to the
-        /// window's min..max (higher latency plots higher); a flat series
-        /// draws mid-band.
-        fn chart(&self, r: Rect, series: &ChartSeries, color: u32) {
-            let span = (WINDOW - 1).max(1) as f32;
-            let range = series.max_ms - series.min_ms;
-            let inset = self.sc(2);
-            let (top, bottom) = (r.top + inset, r.bottom - inset);
-            let map = |pt: &ChartPoint| -> Point {
-                let x = r.left + ((pt.slot as f32 / span) * (r.width() - 1) as f32).round() as i32;
-                let y = if range < 0.5 {
-                    (top + bottom) / 2
-                } else {
-                    let t = ((pt.rtt_ms - series.min_ms) / range) as f32;
-                    bottom - (t * (bottom - top) as f32).round() as i32
-                };
-                Point { x, y }
-            };
-            unsafe {
-                let pen = CreatePen(PS_SOLID, self.sc(1).max(1), color);
-                let op = SelectObject(self.hdc, pen);
-                for run in &series.runs {
-                    if run.len() == 1 {
-                        let pt = map(&run[0]);
-                        self.circle(pt.x, pt.y, self.sc(2).max(2), color);
-                    } else {
-                        let pts: Vec<Point> = run.iter().map(&map).collect();
-                        Polyline(self.hdc, pts.as_ptr(), pts.len() as i32);
-                    }
-                }
-                SelectObject(self.hdc, op);
-                DeleteObject(pen);
-            }
-        }
-
-        /// Rounded-rect border only (NULL_BRUSH keeps the interior).
-        fn outline(&self, r: Rect, radius: i32, color: u32, width: i32) {
-            unsafe {
-                let pen = CreatePen(PS_SOLID, width, color);
-                let ob = SelectObject(self.hdc, GetStockObject(NULL_BRUSH));
-                let op = SelectObject(self.hdc, pen);
-                RoundRect(self.hdc, r.left, r.top, r.right, r.bottom, radius, radius);
-                SelectObject(self.hdc, ob);
-                SelectObject(self.hdc, op);
-                DeleteObject(pen);
-            }
-        }
-
-        /// Pixel width of `s` in `font` (DT_CALCRECT).
-        fn measure(&self, s: &str, font: Handle) -> i32 {
-            unsafe {
-                let of = SelectObject(self.hdc, font);
-                let w = wide_n(s);
-                let mut r = Rect::default();
-                DrawTextW(
-                    self.hdc,
-                    w.as_ptr(),
-                    w.len() as i32,
-                    &mut r,
-                    DT_CALCRECT | DT_NOPREFIX | DT_SINGLELINE,
-                );
-                SelectObject(self.hdc, of);
-                r.width()
-            }
-        }
-
-        fn text(&self, s: &str, mut r: Rect, font: Handle, color: u32, flags: u32) {
-            if s.is_empty() {
-                return;
-            }
-            unsafe {
-                let of = SelectObject(self.hdc, font);
-                SetTextColor(self.hdc, color);
-                let w = wide_n(s);
-                DrawTextW(
-                    self.hdc,
-                    w.as_ptr(),
-                    w.len() as i32,
-                    &mut r,
-                    flags | DT_NOPREFIX | DT_SINGLELINE,
-                );
-                SelectObject(self.hdc, of);
-            }
-        }
-    }
-
     fn paint(hdc: Hdc, client: Rect, scale: f32) {
         let view = view_snapshot();
         let p = Painter { hdc, scale };
@@ -999,6 +970,16 @@ mod app {
             let (ct, cb) = (bar_h + p.sc(2), bar_h + tb_h - p.sc(4));
             let mut cx = pad;
 
+            // ADD sits first — it's the only control that creates state, and
+            // the accent fill marks it as the primary action.
+            let add_text = "+ ADD";
+            let aw = p.measure(add_text, f_badge) + p.sc(20);
+            let add_btn = Rect::new(cx, ct, cx + aw, cb);
+            p.round_rect(add_btn, p.sc(6), ACCENT, None);
+            p.text(add_text, add_btn, f_badge, BG, DT_CENTER | DT_VCENTER);
+            hits.push((add_btn, HitAction::AddButton));
+            cx = add_btn.right + p.sc(8);
+
             let sort_text = format!(
                 "SORT: {} ▾",
                 SORT_LABELS[SORT_MODE.load(Ordering::Relaxed).min(SORT_LABELS.len() - 1)]
@@ -1010,8 +991,44 @@ mod app {
             hits.push((btn, HitAction::SortButton));
             cx = btn.right + p.sc(10);
 
+            // View toggle. Only offered when there is a map to show — an
+            // absent scenarios.json means the button would lead nowhere.
+            let set = scenarios();
+            if !set.is_empty() {
+                let map_on = MAP_MODE.load(Ordering::Relaxed);
+                let t = if map_on { "▦ CARDS" } else { "◈ MAP" };
+                let w = p.measure(t, f_badge) + p.sc(20);
+                let b = Rect::new(cx, ct, cx + w, cb);
+                if map_on {
+                    p.round_rect(b, p.sc(6), ACCENT, None);
+                    p.text(t, b, f_badge, BG, DT_CENTER | DT_VCENTER);
+                } else {
+                    p.round_rect(b, p.sc(6), CARD_BG, Some(CARD_BORDER));
+                    p.text(t, b, f_badge, TEXT, DT_CENTER | DT_VCENTER);
+                }
+                hits.push((b, HitAction::ToggleView));
+                cx = b.right + p.sc(8);
+
+                // In map mode the scenario picker replaces the tag chips:
+                // the map is scoped to one building/floor at a time.
+                if map_on {
+                    let label = map::selected(&set, MAP_INDEX.load(Ordering::Relaxed))
+                        .map(|s| s.label())
+                        .unwrap_or_else(|| "—".into());
+                    let t = format!("{label}  ▸");
+                    let w = p.measure(&t, f_badge) + p.sc(20);
+                    let b = Rect::new(cx, ct, cx + w, cb);
+                    p.round_rect(b, p.sc(6), CARD_BG, Some(CARD_BORDER));
+                    p.text(&t, b, f_badge, TEXT, DT_CENTER | DT_VCENTER);
+                    hits.push((b, HitAction::NextScenario));
+                }
+            }
+
             let active = ACTIVE_TAGS.lock().unwrap().clone();
             for chip in &view.chips {
+                if MAP_MODE.load(Ordering::Relaxed) {
+                    break; // tag chips filter cards, not map nodes
+                }
                 let w = p.measure(chip, f_badge) + p.sc(16);
                 if cx + w > client.right - pad {
                     break; // chip overflow: drop the rest this frame
@@ -1019,7 +1036,7 @@ mod app {
                 let r = Rect::new(cx, ct, cx + w, cb);
                 let selected = active.contains(chip);
                 if selected {
-                    p.round_rect(r, p.sc(10), rgb(0, 240, 255), None);
+                    p.round_rect(r, p.sc(10), ACCENT, None);
                     p.text(chip, r, f_badge, BG, DT_CENTER | DT_VCENTER);
                 } else {
                     p.round_rect(r, p.sc(10), CARD_BG, Some(CARD_BORDER));
@@ -1030,8 +1047,51 @@ mod app {
             }
         }
 
-        // ---- card grid (wraps to the window width) ----
+        // ---- network map (alternative body) ----
         let grid_top = bar_h + tb_h;
+        if MAP_MODE.load(Ordering::Relaxed) {
+            let set = scenarios();
+            let body = Rect::new(client.left, grid_top, client.right, client.bottom);
+            if let Some(sc) = map::selected(&set, MAP_INDEX.load(Ordering::Relaxed)) {
+                // Probe results keyed by host: the map asserts nothing it did
+                // not measure, so a router only goes green/red when a live
+                // card for that address says so.
+                let statuses: Vec<HostStatus> = view
+                    .cards
+                    .iter()
+                    .map(|c| HostStatus {
+                        host: c.sort_host.clone(),
+                        badge: c.badge,
+                        rtt_ms: c.rtt_key,
+                    })
+                    .collect();
+                // Identity gate: a probe result names an address, not a
+                // router, and this inventory reuses private gateways heavily.
+                // ARP is consulted only for addresses that actually have a
+                // result, so a repaint costs a handful of cached lookups.
+                let shared = map::shared_addresses(&set);
+                let nodes = map::resolve_nodes(
+                    sc,
+                    &statuses,
+                    local_host_snapshot().as_ref(),
+                    &pingy_core::util::arp::SystemArp,
+                    &shared,
+                );
+                map::paint(&p, body, sc, &nodes);
+            } else {
+                p.text(
+                    "no scenarios loaded",
+                    body,
+                    f_small,
+                    DIM,
+                    DT_CENTER | DT_VCENTER,
+                );
+            }
+            *HIT_REGIONS.lock().unwrap() = hits;
+            return;
+        }
+
+        // ---- card grid (wraps to the window width) ----
         let cw = p.sc(CARD_W);
         let ch = p.sc(CARD_H);
         let gap = p.sc(GAP);
@@ -1040,7 +1100,7 @@ mod app {
         let order = visible_order(&view.cards);
         if order.is_empty() {
             let msg = if view.cards.is_empty() {
-                "no cards yet"
+                "no targets yet — press + ADD"
             } else {
                 "no cards match the tag filter"
             };
@@ -1152,7 +1212,7 @@ mod app {
                 p.outline(
                     Rect::new(x, y, x + cw, y + ch),
                     p.sc(10),
-                    rgb(0, 240, 255),
+                    ACCENT,
                     p.sc(2).max(2),
                 );
             }
@@ -1305,6 +1365,112 @@ mod app {
         }
     }
 
+    // ---- add / edit / delete ------------------------------------------------
+
+    /// The scale the dialog should draw at — the window's DPI times the user's
+    /// zoom, so the dialog matches the grid it opened over.
+    unsafe fn ui_scale(hwnd: Hwnd) -> f32 {
+        let dpi = GetDpiForWindow(hwnd);
+        (if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }) * settings().zoom as f32
+    }
+
+    /// Open the dialog and turn its outcome into a queued command for the
+    /// worker (which owns the pipe in agent mode and the config in direct
+    /// mode — the UI thread never touches either).
+    unsafe fn run_target_dialog(hwnd: Hwnd, form: TargetForm) {
+        let editing_id = form.editing.as_ref().map(|t| t.id.clone());
+        let Some(outcome) = dialog::open(hwnd, form, ui_scale(hwnd)) else {
+            return;
+        };
+        match (outcome, editing_id) {
+            (dialog::Outcome::Save(form), Some(id)) => {
+                queue_command(UiCommand::Update(form.build(id)));
+            }
+            (dialog::Outcome::Save(form), None) => {
+                let existing: Vec<String> = targets_snapshot().into_iter().map(|t| t.id).collect();
+                let id = form::new_id(&form.label, &form.host, &existing);
+                queue_command(UiCommand::Add(form.build(id)));
+            }
+            (dialog::Outcome::Delete, Some(id)) => queue_command(UiCommand::Remove(id)),
+            // Delete is only offered in edit mode, so this cannot happen.
+            (dialog::Outcome::Delete, None) => {}
+        }
+        InvalidateRect(hwnd, ptr::null(), 0);
+    }
+
+    unsafe fn add_target(hwnd: Hwnd) {
+        run_target_dialog(hwnd, TargetForm::blank());
+    }
+
+    unsafe fn edit_target(hwnd: Hwnd, id: &str) {
+        let Some(target) = targets_snapshot().into_iter().find(|t| t.id == id) else {
+            return; // the target went away between the click and the lookup
+        };
+        run_target_dialog(hwnd, TargetForm::editing(&target));
+    }
+
+    /// The action under a mouse message's `lparam` point, if any.
+    fn hit_test(lparam: isize) -> Option<HitAction> {
+        let x = (lparam & 0xFFFF) as u16 as i16 as i32;
+        let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+        HIT_REGIONS
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+            .map(|(_, a)| a.clone())
+    }
+
+    /// Right-click menu on a card: Edit / Delete.
+    unsafe fn card_menu(hwnd: Hwnd, id: &str) {
+        const CMD_EDIT: usize = 200;
+        const CMD_DELETE: usize = 201;
+
+        let Some(target) = targets_snapshot().into_iter().find(|t| t.id == id) else {
+            return;
+        };
+        let name = target.label.clone().unwrap_or_else(|| target.host.clone());
+
+        let menu = CreatePopupMenu();
+        let edit_label = wide("Edit…");
+        AppendMenuW(menu, MF_STRING, CMD_EDIT, edit_label.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        let delete_label = wide("Delete…");
+        AppendMenuW(menu, MF_STRING, CMD_DELETE, delete_label.as_ptr());
+
+        SetForegroundWindow(hwnd);
+        let mut pt = Point::default();
+        GetCursorPos(&mut pt);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            ptr::null(),
+        ) as usize;
+        DestroyMenu(menu);
+
+        match cmd {
+            CMD_EDIT => edit_target(hwnd, id),
+            CMD_DELETE => {
+                let text = wide(&format!("Delete target '{name}'?"));
+                let caption = wide("Confirm delete");
+                if MessageBoxW(
+                    hwnd,
+                    text.as_ptr(),
+                    caption.as_ptr(),
+                    MB_YESNO | MB_ICONWARNING,
+                ) == IDYES
+                {
+                    queue_command(UiCommand::Remove(id.to_string()));
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Toggle a tag chip in the filter set (C# `TagChipViewModel.IsSelected`).
     fn toggle_chip(name: &str) {
         let mut tags = ACTIVE_TAGS.lock().unwrap();
@@ -1395,6 +1561,11 @@ mod app {
     // ---- window plumbing ---------------------------------------------------
 
     unsafe extern "system" fn wndproc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
+        if IN_PROMPT.load(Ordering::SeqCst) {
+            dbg_log(&format!(
+                " MAIN msg=0x{msg:04X} w=0x{wparam:X} l=0x{lparam:X}"
+            ));
+        }
         match msg {
             WM_PAINT => {
                 let mut ps = PaintStruct {
@@ -1525,8 +1696,21 @@ mod app {
                     .map(|(r, a)| (*r, a.clone()));
                 match hit {
                     Some((r, HitAction::SortButton)) => sort_menu(hwnd, r),
+                    Some((_, HitAction::AddButton)) => add_target(hwnd),
                     Some((_, HitAction::Chip(name))) => {
                         toggle_chip(&name);
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                    Some((_, HitAction::ToggleView)) => {
+                        MAP_MODE.fetch_xor(true, Ordering::Relaxed);
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                    Some((_, HitAction::NextScenario)) => {
+                        let n = scenarios().scenarios.len();
+                        if n > 0 {
+                            let next = (MAP_INDEX.load(Ordering::Relaxed) + 1) % n;
+                            MAP_INDEX.store(next, Ordering::Relaxed);
+                        }
                         InvalidateRect(hwnd, ptr::null(), 0);
                     }
                     // Arm a potential drag — unless a filter is active
@@ -1588,6 +1772,26 @@ mod app {
                 InvalidateRect(hwnd, ptr::null(), 0);
                 0
             }
+            // Double-click a card to edit it (the C# widget's edit gesture).
+            WM_LBUTTONDBLCLK => {
+                // A double-click also delivers WM_LBUTTONDOWN, which armed a
+                // drag — cancel it so the dialog doesn't open mid-drag.
+                if DRAG.lock().unwrap().take().is_some() {
+                    ReleaseCapture();
+                }
+                if let Some(HitAction::Card(id)) = hit_test(lparam) {
+                    edit_target(hwnd, &id);
+                }
+                0
+            }
+            // Right-click a card for Edit / Delete without opening the dialog
+            // first — the same two actions, one step shorter.
+            WM_RBUTTONDOWN => {
+                if let Some(HitAction::Card(id)) = hit_test(lparam) {
+                    card_menu(hwnd, &id);
+                }
+                0
+            }
             WM_CLOSE => {
                 handle_close(hwnd);
                 0
@@ -1635,7 +1839,9 @@ mod app {
             let class_name = wide("PingyWidget");
             let wc = WndClassExW {
                 cb_size: std::mem::size_of::<WndClassExW>() as u32,
-                style: CS_HREDRAW | CS_VREDRAW,
+                // CS_DBLCLKS or WM_LBUTTONDBLCLK never arrives (double-click
+                // a card = edit).
+                style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
                 lpfn_wnd_proc: wndproc,
                 cb_cls_extra: 0,
                 cb_wnd_extra: 0,
