@@ -50,7 +50,18 @@
       "WebSearch",
       "Bash(tasklist //FI \"IMAGENAME eq Pingy.Widget.exe\")",
       "Bash(awk '{print $2}')",
-      "Bash(xargs -I{} taskkill //PID {} //F)"
+      "Bash(xargs -I{} taskkill //PID {} //F)",
+      "PowerShell(& \"$env:USERPROFILE\\\\.cargo\\\\bin\\\\cargo.exe\" test --lib probing 2>&1 | Select-Object -Last 30)",
+      "PowerShell(& \"C:\\\\Users\\\\Client\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\D--Programming-Files-Repository-pingy\\\\2919a694-5612-4dbe-8ab9-ed4a79aab880\\\\scratchpad\\\\parse-xlsx.ps1\")",
+      "PowerShell($data = Get-Content -Raw \"C:\\\\Users\\\\Client\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\D--Programming-Files-Repository-pingy\\\\2919a694-5612-4dbe-8ab9-ed4a79aab880\\\\scratchpad\\\\sheet1.json\" | ConvertFrom-Json; $data | Where-Object { $_.Row -in 1,2,4,19 } | Format-List Row,A,B,F,G,H,I,J)",
+      "Bash(cargo clippy *)",
+      "Bash(cargo fmt *)",
+      "Bash(echo \"FMT_EXIT:$?\")",
+      "Bash(dotnet --list-runtimes)",
+      "Read(//c/Program Files/dotnet/**)",
+      "Bash(cargo run *)",
+      "Bash(cargo build *)",
+      "PowerShell(& \"D:\\\\Programming Files\\\\Repository\\\\pingy\\\\prototypes\\\\probe-status.ps1\")"
     ]
   }
 }
