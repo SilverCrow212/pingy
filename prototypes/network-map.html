@@ -1,0 +1,765 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pingy — Network Map (Scenario Canvas Prototype)</title>
+<style>
+  :root {
+    --bg: #1a1d24;
+    --panel: #22262f;
+    --panel-2: #2a2f3a;
+    --border: #3a4150;
+    --text: #e8eaf0;
+    --muted: #8b93a5;
+    --accent: #23d0c8;      /* pingy cyan */
+    --accent-dim: #23d0c855;
+    --warn: #f5c95c;
+    --bad: #f0569a;
+    --bad-dim: #f0569a55;
+    --node: #262b36;
+    --node-border: #414a5c;
+
+    /* Probe status. Shared with the widget's paint.rs so the map and the card
+       grid read as one product: --up is GOOD, --unknown is POOR. */
+    --up: #34c77b;
+    --up-dim: #34c77b55;
+    --unknown: #f2995a;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { height: 100%; overflow: hidden; }
+  body {
+    font-family: "Segoe UI", system-ui, sans-serif;
+    background: var(--bg); color: var(--text);
+    display: flex; flex-direction: column;
+  }
+
+  /* ── Top bar ─────────────────────────────── */
+  header {
+    display: flex; align-items: center; gap: 12px;
+    padding: 10px 16px; background: var(--panel);
+    border-bottom: 1px solid var(--border); z-index: 20;
+  }
+  header .logo { font-weight: 700; letter-spacing: .5px; }
+  header .logo span { color: var(--accent); }
+  header .crumb { color: var(--muted); font-size: 13px; }
+  header input[type=search] {
+    margin-left: auto; width: 240px; padding: 6px 10px;
+    background: var(--bg); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px; outline: none;
+  }
+  header input[type=search]:focus { border-color: var(--accent); }
+  header button {
+    padding: 6px 12px; border-radius: 6px; border: 1px solid var(--border);
+    background: var(--panel-2); color: var(--text); cursor: pointer; font-size: 13px;
+  }
+  header button:hover { border-color: var(--accent); color: var(--accent); }
+
+  /* ── Layout ──────────────────────────────── */
+  main { flex: 1; display: flex; min-height: 0; }
+
+  /* Sidebar: scenarios per building/floor */
+  #sidebar {
+    width: 250px; background: var(--panel); border-right: 1px solid var(--border);
+    overflow-y: auto; flex-shrink: 0;
+  }
+  #sidebar h2 {
+    font-size: 11px; text-transform: uppercase; letter-spacing: 1px;
+    color: var(--muted); padding: 12px 14px 6px;
+  }
+  .bgroup > .bname {
+    display: flex; align-items: center; gap: 6px;
+    padding: 8px 14px; cursor: pointer; font-size: 13px; font-weight: 600;
+    user-select: none;
+  }
+  .bgroup > .bname:hover { background: var(--panel-2); }
+  .bgroup .arrow { transition: transform .15s; font-size: 10px; color: var(--muted); }
+  .bgroup.open .arrow { transform: rotate(90deg); }
+  .bgroup .floors { display: none; }
+  .bgroup.open .floors { display: block; }
+  .floor-item {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 6px 14px 6px 30px; cursor: pointer; font-size: 13px; color: var(--muted);
+    user-select: none;
+  }
+  .floor-item:hover { background: var(--panel-2); color: var(--text); }
+  .floor-item.active { background: var(--panel-2); color: var(--accent); border-right: 2px solid var(--accent); }
+  .floor-item .count {
+    font-size: 11px; background: var(--bg); border-radius: 10px; padding: 1px 8px;
+  }
+  .floor-item.hidden { display: none; }
+
+  /* ── Canvas ──────────────────────────────── */
+  #canvas-wrap { flex: 1; position: relative; overflow: hidden; background: var(--bg); }
+  #canvas-wrap::before {   /* n8n-style dot grid */
+    content: ""; position: absolute; inset: 0;
+    background-image: radial-gradient(circle, #ffffff14 1px, transparent 1px);
+    background-size: 22px 22px; pointer-events: none;
+  }
+  #viewport { position: absolute; top: 0; left: 0; transform-origin: 0 0; }
+  #edges { position: absolute; top: 0; left: 0; overflow: visible; pointer-events: none; }
+  #edges path.edge {
+    fill: none; stroke: var(--accent); stroke-width: 2.5; pointer-events: stroke;
+    cursor: pointer; stroke-dasharray: 8 5; animation: dash 1.2s linear infinite;
+  }
+  #edges path.edge:hover { stroke: var(--bad); }
+  /* Probe status — an edge takes the state of the router it points at. */
+  #edges path.edge.st-up      { stroke: var(--up); }
+  #edges path.edge.st-down    { stroke: var(--bad); }
+  #edges path.edge.st-unknown { stroke: var(--unknown); opacity: .55; }
+  #edges path.temp { fill: none; stroke: var(--muted); stroke-width: 2; stroke-dasharray: 5 5; }
+  @keyframes dash { to { stroke-dashoffset: -13; } }
+
+  /* Nodes */
+  .node {
+    position: absolute; width: 190px; background: var(--node);
+    border: 1.5px solid var(--node-border); border-radius: 10px;
+    box-shadow: 0 4px 14px #0006; cursor: grab; user-select: none;
+  }
+  .node:active { cursor: grabbing; }
+  .node.selected { border-color: var(--warn); }
+  .node.connected { border-color: var(--accent); box-shadow: 0 0 12px var(--accent-dim); }
+  .node.dim { opacity: .25; }
+
+  /* ── Probe status ──────────────────────────────────────────────────────
+     Three states, deliberately. "No reply" is NOT the same claim as "down":
+     each router NATs its own 192.168.x.0/24, so from any one machine only
+     the local subnet is routable and everything else is simply unknowable.
+     Painting those red would light up ~206 of 207 nodes on every machine.
+     Status styling outranks .connected, hence the ordering here. */
+  .node.st-up      { border-color: var(--up);   box-shadow: 0 0 12px var(--up-dim); }
+  .node.st-down    { border-color: var(--bad);  box-shadow: 0 0 12px var(--bad-dim); }
+  .node.st-unknown { border-color: var(--unknown); box-shadow: none; }
+  .node.st-unknown .head .icon { filter: saturate(.35); }
+
+  /* Status pip in the node header, mirroring the widget's card badge. */
+  .node .pip {
+    width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0;
+    margin-left: auto; margin-right: 8px; display: none;
+  }
+  .node.st-up .pip      { display: block; background: var(--up); }
+  .node.st-down .pip    { display: block; background: var(--bad); }
+  .node.st-unknown .pip { display: block; background: var(--unknown); }
+
+  /* Status legend + freshness readout in the header. */
+  /* The header is a single nowrap row: the status bar and buttons hold their
+     size and the search field is the only thing allowed to give, otherwise a
+     narrow window wraps the logo and button labels onto three lines each. */
+  header .logo, header .crumb, header button { white-space: nowrap; }
+  header input[type=search] { flex: 0 1 240px; min-width: 60px; }
+
+  #status-bar {
+    display: none; align-items: center; gap: 14px; flex-shrink: 0;
+    font-size: 12px; color: var(--muted); margin-left: 4px; white-space: nowrap;
+  }
+  #status-bar.on { display: flex; }
+  /* Below this width the legend is the first thing to go; the counts in
+     #status-age still carry the numbers. */
+  @media (max-width: 1180px) { #status-bar .key { display: none; } }
+  #status-bar .key { display: flex; align-items: center; gap: 5px; }
+  #status-bar .dot { width: 8px; height: 8px; border-radius: 50%; }
+  #status-bar .dot.up { background: var(--up); }
+  #status-bar .dot.down { background: var(--bad); }
+  #status-bar .dot.unknown { background: var(--unknown); }
+
+  /* Drag-and-drop affordance for status.json. */
+  body.dropping::after {
+    content: "drop status.json to color the map";
+    position: fixed; inset: 0; z-index: 100;
+    display: flex; align-items: center; justify-content: center;
+    background: #0009; border: 3px dashed var(--accent);
+    color: var(--accent); font-size: 20px; font-weight: 600;
+    pointer-events: none;
+  }
+  .node .head {
+    display: flex; align-items: center; gap: 8px;
+    padding: 8px 10px; border-bottom: 1px solid #ffffff10;
+  }
+  .node .icon {
+    width: 26px; height: 26px; border-radius: 6px; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: center; font-size: 14px;
+    background: #23d0c81f;
+  }
+  .node .title { font-size: 13px; font-weight: 600; line-height: 1.2; word-break: break-word; }
+  .node .sub { padding: 6px 10px 8px; font-size: 11px; color: var(--muted); line-height: 1.35; word-break: break-word; }
+  .node .badge {
+    position: absolute; top: -9px; right: 10px; font-size: 9px; font-weight: 700;
+    letter-spacing: .5px; background: var(--accent); color: #08302e;
+    padding: 2px 7px; border-radius: 8px; display: none;
+  }
+  .node.connected .badge { display: block; }
+  /* The badge describes the wire, so it must not keep saying CONNECTED while
+     the router at the far end is silent — that is the one moment it reads as
+     reassurance. Text is swapped in applyStatus(); the fill follows. */
+  .node.connected.st-down .badge    { background: var(--bad);     color: #3d0a20; }
+  .node.connected.st-unknown .badge { background: var(--unknown); color: #3d1f08; }
+  .node.device {
+    background: linear-gradient(160deg, #12433f, #1a2a30); border-color: var(--accent);
+    width: 170px;
+  }
+  .node.device .icon { background: var(--accent); color: #06302d; }
+
+  .port {
+    position: absolute; width: 14px; height: 14px; border-radius: 50%;
+    background: var(--panel); border: 2px solid var(--muted); top: 50%;
+    transform: translateY(-50%); cursor: crosshair; z-index: 5;
+  }
+  .port:hover { border-color: var(--accent); background: var(--accent-dim); }
+  .port.in  { left: -8px; }
+  .port.out { right: -8px; }
+
+  /* ── Details panel ───────────────────────── */
+  #details {
+    width: 290px; background: var(--panel); border-left: 1px solid var(--border);
+    padding: 16px; overflow-y: auto; flex-shrink: 0; display: none;
+  }
+  #details.open { display: block; }
+  #details h3 { font-size: 15px; margin-bottom: 2px; word-break: break-word; }
+  #details .loc { color: var(--muted); font-size: 12px; margin-bottom: 14px; word-break: break-word; }
+  #details dl { font-size: 12px; }
+  #details dt { color: var(--muted); text-transform: uppercase; font-size: 10px; letter-spacing: .8px; margin-top: 10px; }
+  #details dd { margin-top: 2px; font-family: Consolas, monospace; word-break: break-all; }
+  #details .sec { margin-top: 18px; padding-top: 12px; border-top: 1px solid var(--border); }
+  #details label { display: block; font-size: 10px; text-transform: uppercase; letter-spacing: .8px; color: var(--muted); margin: 10px 0 4px; }
+  #details select {
+    width: 100%; padding: 6px 8px; background: var(--bg); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px;
+  }
+  #details .conn-state { margin-top: 14px; font-size: 12px; padding: 8px 10px; border-radius: 6px; background: var(--bg); }
+  #details .conn-state.yes { color: var(--accent); }
+  #details button.disconnect {
+    margin-top: 10px; width: 100%; padding: 7px; border-radius: 6px;
+    border: 1px solid var(--bad); background: transparent; color: var(--bad); cursor: pointer;
+  }
+  #details .close { float: right; cursor: pointer; color: var(--muted); font-size: 16px; }
+
+  /* Hint bar */
+  #hint {
+    position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%);
+    background: #000a; padding: 6px 14px; border-radius: 8px; font-size: 12px;
+    color: var(--muted); pointer-events: none; white-space: nowrap; z-index: 15;
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="logo">pingy <span>· network map</span></div>
+  <div class="crumb" id="crumb"></div>
+  <input type="search" id="search" placeholder="Search routers / floors…">
+  <div id="status-bar">
+    <span class="key"><span class="dot up"></span>up</span>
+    <span class="key"><span class="dot down"></span>down</span>
+    <span class="key"><span class="dot unknown"></span>not reachable from here</span>
+    <span id="status-age"></span>
+    <button id="btn-clear-status">Clear</button>
+  </div>
+  <input type="file" id="status-file" accept=".json,application/json" hidden>
+  <button id="btn-status">Load status…</button>
+  <button id="btn-reset">Reset layout</button>
+  <button id="btn-export">Export JSON</button>
+</header>
+
+<main>
+  <nav id="sidebar">
+    <h2>Scenarios — building / floor</h2>
+    <div id="scenario-list"></div>
+  </nav>
+
+  <div id="canvas-wrap">
+    <div id="viewport">
+      <svg id="edges" width="10" height="10"></svg>
+      <div id="nodes"></div>
+    </div>
+    <div id="hint">drag node ⋅ drag empty space to pan ⋅ scroll to zoom ⋅ drag ● port→port to connect ⋅ click a wire to disconnect</div>
+  </div>
+
+  <aside id="details"></aside>
+</main>
+
+<script>
+"use strict";
+/* ═══ Data (generated from "Wifi Routers update me.xlsx", sheet " Wifi Router List (NEW)".
+   Router name = SSID column. Credentials are intentionally NOT included. ═══ */
+const ROUTERS = [{"id":"r2","name":"RDRouter","location":"CTSCAN Reading Rm.","wan":"DHCP (VLAN 210)","lan":"192.168.0.1","mac":"","brand":"","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r3","name":"NO WIFI HERE/ NO WIFI HERE GUEST","location":"FMO Cottage","wan":"DHCP (VLAN 230)","lan":"192.168.1.1","mac":"","brand":"Tenda","building":"Grounds \u0026 Cottages","floor":"Ground / Unspecified"},{"id":"r4","name":"p3dia","location":"Neurology Ward Conference Room (Main bldg 2nd fl)","wan":"DHCP","lan":"192.168.0.1","mac":"AC:84:C6:75:52:DE","brand":"TP-Link TL-WR841HP","building":"Main Hospital","floor":"2nd Floor"},{"id":"r5","name":"BILLING","location":"Billing (Chapel)","wan":"DHCP (VLAN 240)","lan":"192.168.2.1","mac":"80:1F:02:CF:E8:29","brand":"Edimax","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r6","name":"DSM5","location":"Psych OPD (DR. AGUSTIN)","wan":"DHCP","lan":"192.168.0.1","mac":"D8:32:14:98:6C:D8","brand":"TENDA","building":"Psychiatry Complex","floor":"Ground / Unspecified"},{"id":"r9","name":"MainLab Recep","location":"MAIN LAB RECEPTION","wan":"DHCP","lan":"192.168.5.1","mac":"50:0F:F5:9A:7B:30","brand":"TENDA NOVA MW6","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r12","name":"Lab_Garden","location":"Laboratory Results (Garden)","wan":"DHCP","lan":"192.168.8.1","mac":"50:0F:F5:9A:7B:80","brand":"TENDA NOVA MW6","building":"Grounds \u0026 Cottages","floor":"Ground / Unspecified"},{"id":"r13","name":"CashOPS Wifi","location":"Cashier Operations Office","wan":"DHCP","lan":"192.168.9.1","mac":"60:83:E7:14:45:EC","brand":"TP-Link Archer C80","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r14","name":"ISO Wifi","location":"ISO Office (OPD)","wan":"192.168.7.166","lan":"192.168.10.1","mac":"E8:DE:27:EA:11:E0","brand":"TP-Link Archer C80","building":"OPD Building","floor":"Ground / Unspecified"},{"id":"r15","name":"PHU","location":"MIS Office","wan":"DHCP","lan":"192.168.11.1","mac":"90:9A:4A:DE:37:8A","brand":"TP-Link Archer 80 AC1900","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r16","name":"CIF Swabbing","location":"CIF Swabbing","wan":"DHCP","lan":"192.168.12.1","mac":"90:9A:4A:DE:37:C2","brand":"TP-Link Archer 80 AC1900","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r17","name":"MISTPLINK3","location":"MIS Office","wan":"DHCP","lan":"192.168.13.1","mac":"90:9A:4A:DE:37:F8","brand":"TP-Link Archer 80 AC1900","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r18","name":"OnceABloodDonor,AlwaysALifeSaver","location":"Blood Donors","wan":"DHCP","lan":"192.168.14.1","mac":"50:0F:F5:A1:BA:D0","brand":"Tenda AC1200","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r19","name":"MYPLDTDSLBizIceCream","location":"PCR Laboratory (2nd Fl Covid Area","wan":"192.168.7.130","lan":"192.168.15.1","mac":"","brand":"PLDTMyDSLIceCream","building":"Main Hospital","floor":"2nd Floor"},{"id":"r20","name":"Audit 2022","location":"MIS OFFICE","wan":"DHCP","lan":"192.168.16.1","mac":"B4:B0:24:DD:D7:47","brand":"TP-Link Archer C80 AC1900","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r21","name":"MIS Extension","location":"MIS (Programmer Room)","wan":"DHCP","lan":"192.168.17.1","mac":"A8:42:A1:9E:CD:78","brand":"TP Link Archer AX12","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r22","name":"SPR 3F","location":"SPR 3rd Floor","wan":"DHCP","lan":"192.168.18.1","mac":"F0:A7:31:15:C1:98","brand":"TP-Link Archer AX12 AX1500","building":"Main Hospital","floor":"3rd Floor"},{"id":"r24","name":"Psych3rd Wifi","location":"Psychiatry Ward 3rd Fl.","wan":"DHCP (VLAN 230)","lan":"192.168.20.1","mac":"CC:2D:21:27:52:40","brand":"Tenda F9","building":"Psychiatry Complex","floor":"3rd Floor"},{"id":"r29","name":"MIS D-Link Wifi","location":"","wan":"DHCP","lan":"192.168.25.1","mac":"90:94:E4:B3:CC:F0","brand":"D-Link DIR-600","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r35","name":"PSYCH OPD Office/5G","location":"Psychiatry OPD Office","wan":"DHCP","lan":"192.168.31.1","mac":"54:48:E6:A3:E6:8D","brand":"Xiaomi Mi Router 4A","building":"Psychiatry Complex","floor":"Ground / Unspecified"},{"id":"r38","name":"Flowcy","location":"PCR Laboratory (3rd Fl) Flowcytometry","wan":"DHCP (VLAN 110)","lan":"192.168.34.1","mac":"6C:5A:B0:01:A2:B2","brand":"TP-LINK Archer C80","building":"Main Hospital","floor":"3rd Floor"},{"id":"r39","name":"ERFV Wifi","location":"ER Flavier Nurse station 1st fl","wan":"DHCP","lan":"192.168.35.1","mac":"00:23:69:C3:C8:4A","brand":"Cisco WRT54G2 V1","building":"Flavier Building","floor":"1st Floor"},{"id":"r40","name":"DOCTORS","location":"Dr\u0027s Quarters 1st fl","wan":"DHCP","lan":"192.168.36.1","mac":"B0:BE:76:3B:AE:C0","brand":"TP-Link TL-WR841HP","building":"Main Hospital","floor":"1st Floor"},{"id":"r41","name":"PCR3rdFlr","location":"PCR 3RD FLOOR(SIR Romel)","wan":"DHCP","lan":"192.168.37.1","mac":"","brand":"","building":"Main Hospital","floor":"3rd Floor"},{"id":"r42","name":"ER-OPD-LAB","location":"ER OPD LABORATORY","wan":"DHCP","lan":"192.168.38.1","mac":"00:0c:f6:cf:7d:ec","brand":"SITECOM 300NX2\nWLR-2000 V2 001","building":"OPD Building","floor":"Ground / Unspecified"},{"id":"r43","name":"*router only no wifi*","location":"PT OPD Physical Therapy Lounge","wan":"DHCP","lan":"192.168.39.1","mac":"00:1D:0F:EF:9C:2E","brand":"TL-R402M","building":"OPD Building","floor":"Ground / Unspecified"},{"id":"r44","name":"OphthaConf","location":"Ophthalmology Office","wan":"192.168.6.140","lan":"192.168.40.1","mac":"D4:6E:0E:98:37:7F","brand":"TP-Link TL-WR841N","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r45","name":"OncoPharmacy","location":"Onco Pharmacy","wan":"DHCP","lan":"192.168.41.1","mac":"EC:AD:E0:3D:15:A7","brand":"D-LINK DIR-1360","building":"Cancer Center","floor":"Ground / Unspecified"},{"id":"r46","name":"CHEMO_Hallway","location":"CHEMO HALLWAY","wan":"DHCP","lan":"192.168.42.1","mac":"EC:AD:E0:3D:02:BB","brand":"D-LINK DIR-1360","building":"Cancer Center","floor":"Ground / Unspecified"},{"id":"r47","name":"ODTRO","location":"ODTRO 2nd Floor Office","wan":"DHCP","lan":"192.168.43.1","mac":"C0:4A:00:D0:76:E6","brand":"TPLINK(WR841ND","building":"ODTRC","floor":"2nd Floor"},{"id":"r48","name":"Rad_Onco","location":"Radio Oncology","wan":"DHCP","lan":"192.168.44.1","mac":"EC:AD:E0:3D:03:71","brand":"D-LINK DIR-1360","building":"Cancer Center","floor":"Ground / Unspecified"},{"id":"r49","name":"OphthaOPD","location":"Ophtha ODP","wan":"DHCP","lan":"192.168.45.1","mac":"B0:95:75:05:C0:CC","brand":"TP-Link AC750","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r50","name":"PMO","location":"PMO","wan":"DHCP","lan":"192.168.46.1","mac":"E8:DE:27:E9:E9:C6","brand":"TP-Link TL-WR740N v4","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r51","name":"CC_Room4","location":"Cancer Center Room 4","wan":"DHCP","lan":"192.168.47.1","mac":"EC:AD:E0:3D:01:D4","brand":"D-LINK DIR-1360","building":"Cancer Center","floor":"Ground / Unspecified"},{"id":"r52","name":"SPR 2F","location":"SPR 2nd Floor","wan":"DHCP","lan":"192.168.48.1","mac":"F0:A7:31:15:9B:BC","brand":"TP-LINK Archer AX12 AC1500","building":"Main Hospital","floor":"2nd Floor"},{"id":"r53","name":"Ren","location":"OPD Kiosk","wan":"DHCP","lan":"192.168.49.1","mac":"84:D8:1B:6C:B9:6E","brand":"TP-Link TL-WR840N","building":"OPD Building","floor":"Ground / Unspecified"},{"id":"r54","name":"Surgwest Wifi","location":"Surgery Conference Rm. (Formerly Surgery west)","wan":"DHCP","lan":"192.168.50.1","mac":"D8:32:14:5C:4A:08","brand":"Tenda N300","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r55","name":"Xray_wifi 2g/ Xray_wifi 5g","location":"Xray Reading Room","wan":"DHCP","lan":"192.168.51.1","mac":"E4:71:85:60:FF:B6","brand":"Almond 3","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r56","name":"Psychiatry","location":"Psychiatry OPD","wan":"DHCP","lan":"192.168.52.1","mac":"F8:D1:11:76:BB:06","brand":"TPLINK tl-wr741n","building":"Psychiatry Complex","floor":"Ground / Unspecified"},{"id":"r57","name":"Ultrasound","location":"Ultrasound","wan":"DHCP","lan":"192.168.53.1","mac":"C0:C9:E3:86:3B:88","brand":"TL-WR841HP","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r59","name":"mccconference","location":"MCC Office","wan":"192.168.7.88","lan":"192.168.55.1","mac":"","brand":"ASUS RT-AC59u","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r60","name":"MISASUS","location":"MIS Office","wan":"192.168.7.86","lan":"192.168.56.1","mac":"A8:5E:45:07:8C:78/7C","brand":"ASUS RT-AC59u","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r61","name":"Pedia Lounge","location":"Flavier - Pedia Lounge 2nd Flr","wan":"DHCP","lan":"192.168.57.1","mac":"0C:EF:15:E3:D1:94","brand":"TP-LINK ARCHER AX12","building":"Flavier Building","floor":"2nd Floor"},{"id":"r62","name":"Legal_wifi","location":"Legal Office","wan":"DHCP","lan":"192.168.58.1","mac":"E8:48:B8:F8:BB:58","brand":"TP-LINK AC1200","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r63","name":"Petro Wifi","location":"PETRO","wan":"DHCP","lan":"192.168.59.1","mac":"00:5F:67:AD:1A:88","brand":"TP-LINK ARCHER C80","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r64","name":"PediaONCO","location":"Pedia ONCO (Room 6)","wan":"DHCP","lan":"192.168.60.1","mac":"D8:32:14:98:06:68","brand":"Tenda N300","building":"Cancer Center","floor":"Ground / Unspecified"},{"id":"r65","name":"Pedia TPL","location":"Pedia Conference Room (OPD)","wan":"DHCP","lan":"192.168.61.1","mac":"D8:32:14:98:06:69","brand":"TL-WR840N","building":"OPD Building","floor":"Ground / Unspecified"},{"id":"r66","name":"SurgeryOPD","location":"Surgery OPD 4th","wan":"DHCP (VLAN 120)","lan":"192.168.62.1","mac":"D8:32:14:5C:48:08","brand":"Tenda N300","building":"OPD Building","floor":"4th Floor"},{"id":"r67","name":"Neuro_Exam","location":"Neurology Ward","wan":"","lan":"192.168.63.1","mac":"04:95:E6:A9:1C:C0","brand":"Tenda-FH456","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r68","name":"Cancer Center","location":"Used at Cancer Center","wan":"DHCP","lan":"192.168.65.1","mac":"","brand":"","building":"Cancer Center","floor":"Ground / Unspecified"},{"id":"r69","name":"PMO","location":"Procument Management Office","wan":"DHCP","lan":"192.168.66.1","mac":"E8:DE:27:E9:E9:C6","brand":"TPLINK WR740N","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r70","name":"OB Clean ER","location":"OB Clean ER","wan":"DHCP","lan":"192.168.67.1","mac":"B0:A7:B9:8E:64:0C","brand":"TP-Link TL-WR840N","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r71","name":"OphthaConfe1","location":"Ophtha Conference","wan":"DHCP","lan":"192.168.68.1","mac":"5C:A6:E6:B3:32:F0","brand":"TP-Link Archer AX55","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r72","name":"OphthaConfe2","location":"Ophtha Conference","wan":"DHCP","lan":"192.168.69.1","mac":"5C:A6:E6:B3:31:64","brand":"TP-Link Archer AX55","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r73","name":"SUBUKANMO","location":"Microbiology Office","wan":"DHCP","lan":"192.168.70.1","mac":"B0:A7:B9:EF:C3:1E","brand":"TP-Link TL-WR840N","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r74","name":"Surgery Payward","location":"Surgery Payward","wan":"DHCP","lan":"192.168.71.1","mac":"78:98:E8:77:89:8F","brand":"D-Link DIR-X1560","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r75","name":"ENT_Ward","location":"ENT Ward","wan":"DHCP","lan":"192.168.72.1","mac":"04:95:E6:20:68:08","brand":"Tenda AC1200","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r76","name":"Pedia Subspec (Adolescent)","location":"Pedia Subspecialty","wan":"DHCP","lan":"192.168.73.1","mac":"28:EE:52:4F:0d:36","brand":"TP-Link Archer C24","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r78","name":"Palliative-OPD","location":"Palliative OPD","wan":"DHCP","lan":"192.168.75.1","mac":"B0:95:75:05:BF:58","brand":"TP-Link AC750 Archer C20","building":"OPD Building","floor":"Ground / Unspecified"},{"id":"r79","name":"Surgery Lounge OPD","location":"OPD Surgery Lounge (3rd fl)","wan":"DHCP","lan":"192.168.76.1","mac":"A0:F3:C1:F2:05:3E","brand":"TP-Link TL-MR3420","building":"OPD Building","floor":"3rd Floor"},{"id":"r80","name":"BB_Wifi","location":"BloodBank","wan":"DHCP","lan":"192.168.77.1","mac":"94:10:3E:1B:B7:BF","brand":"LinkSys E44500","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r81","name":"OrthoOPD","location":"Ortho OPD","wan":"DHCP","lan":"192.168.78.1","mac":"AC:84:c6:1E:FF:58","brand":"TP-Link TL-WR940N","building":"OPD Building","floor":"Ground / Unspecified"},{"id":"r82","name":"Dental Wifi","location":"Dental OPD","wan":"DHCP","lan":"192.168.79.1","mac":"6C:5A:B0:13:c4:72","brand":"TP-Link TL-WR841HP","building":"OPD Building","floor":"Ground / Unspecified"},{"id":"r83","name":"OBCon Wifi","location":"OB Conference Room","wan":"192.168.7.170","lan":"192.168.80.1","mac":"D8:0D:17:F8:B4:B6","brand":"TP-Link TL-WR840N","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r85","name":"CovidOR","location":"Flavier 3rd fl. Drs. Quarters","wan":"DHCP","lan":"192.168.82.1","mac":"C0:56:27:31:05:14","brand":"LinkSys E1200","building":"Flavier Building","floor":"3rd Floor"},{"id":"r86","name":"ENTOPD Wifi","location":"ENT OPD (4th fl)","wan":"DHCP (VLAN 120)","lan":"192.168.83.1","mac":"70:4F:57:ED:CD:DD","brand":"TP-Link AC1200","building":"OPD Building","floor":"4th Floor"},{"id":"r87","name":"PNRU OFFICE Wifi","location":"PNRU Office","wan":"DHCP","lan":"192.168.84.1","mac":"B4:B0:24:DD:D4:9B","brand":"TP-Link AC1900","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r88","name":"PCRWifi","location":"PCR Laboratory (???)","wan":"DHCP","lan":"192.168.85.1","mac":"64:66:B3:6C:74:12","brand":"TP-Link TL-WR740N","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r89","name":"Internal Medicine 3F OPD","location":"Internal Medicine","wan":"DHCP","lan":"192.168.86.1","mac":"B4:B0:24:DD:D7:23","brand":"TP-Link AC1900","building":"OPD Building","floor":"3rd Floor"},{"id":"r90","name":"Med 4F Station 4","location":"Medical 4th Floor Flavier Station 4","wan":"DHCP","lan":"192.168.87.1","mac":"B4:B0:24:DD:D7:2F","brand":"TP-Link AC1900","building":"Flavier Building","floor":"4th Floor"},{"id":"r91","name":"MICU_Flavier","location":"MICU Flavier (3rd Floor)","wan":"DHCP","lan":"192.168.88.1","mac":"78:98:E8:77:8A:DC","brand":"D-LINK X1560","building":"Flavier Building","floor":"3rd Floor"},{"id":"r92","name":"PsychRecept","location":"Psych OPD Reception","wan":"DHCP","lan":"192.168.89.1","mac":"64:66:B3:77:14:16","brand":"TP-LINK WR740N","building":"Psychiatry Complex","floor":"Ground / Unspecified"},{"id":"r93","name":"CCRoom4 Wifi","location":"Cancer Center Subspec Clinic Room 4 (NEW)","wan":"DHCP","lan":"192.168.90.1","mac":"90:F6:52:04:67:15","brand":"TP-Link AC750","building":"Cancer Center","floor":"Ground / Unspecified"},{"id":"r94","name":"PHU Wifi","location":"HEPO/PHU","wan":"DHCP","lan":"192.168.91.1","mac":"34:0A:33:80:DF:D9","brand":"D-LINK EXO AX1500","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r95","name":"Secretary Cottage","location":"Secretary\u0027s Cottage","wan":"DHCP","lan":"192.168.92.1","mac":"34:0A:33:80:E5:31","brand":"D-LINK EXO AX1500","building":"Grounds \u0026 Cottages","floor":"Ground / Unspecified"},{"id":"r96","name":"Garden Tent Wifi2G/5G","location":"Garden Triage","wan":"DHCP","lan":"192.168.93.1","mac":"","brand":"D-LINK EXO AX1500","building":"Grounds \u0026 Cottages","floor":"Ground / Unspecified"},{"id":"r97","name":"BAC Wifi","location":"BAC","wan":"DHCP","lan":"192.168.94.1","mac":"34:0A:33:80:E5:55","brand":"D-LINK EXO AX1500","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r98","name":"HEDMU Wifi","location":"HEDMU 1","wan":"DHCP","lan":"192.168.95.1","mac":"60:32:B1:0E:49:41","brand":"TP-Link AC1200","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r99","name":"HEDMU Wifi 2","location":"HEDMU 2","wan":"DHCP","lan":"192.168.96.1","mac":"60:32:B1:0E:5C:37","brand":"TP-Link AC1200","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r100","name":"RadConsultation","location":"Radiation Conference (cancer center)","wan":"DHCP","lan":"192.168.97.1","mac":"C0:C9:E3:B6:79:34","brand":"TP-Link WR841N","building":"Cancer Center","floor":"Ground / Unspecified"},{"id":"r101","name":"TreatmentRoom-ODTRC","location":"ODTRC 2F (Treatment Rm)","wan":"DHCP","lan":"192.168.98.1","mac":"40:3F:8C:C3:B7:EF","brand":"TP-Link AC1900 Archer C80","building":"ODTRC","floor":"2nd Floor"},{"id":"r102","name":"PsychServices-ODTRC","location":"ODTRC 3F (Psych Services)","wan":"DHCP","lan":"192.168.99.1","mac":"40:3F:8C:C3:A5:3E","brand":"TP-Link AC1900 Archer C80","building":"ODTRC","floor":"3rd Floor"},{"id":"r103","name":"SocialServices-ODTRC","location":"ODTRC 3F (Social Services)","wan":"DHCP","lan":"192.168.100.1","mac":"40:3F:8C:C3:A4:CC","brand":"TP-Link AC1900 Archer C80","building":"ODTRC","floor":"3rd Floor"},{"id":"r104","name":"SurgeryChairmanWifi","location":"Surgery Chairman\u0027s Office","wan":"DHCP","lan":"192.168.101.1","mac":"00:5F:67:AD:3D:F3","brand":"TP-Link AC1900 Archer C80","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r105","name":"PCR 3rd","location":"PCR basement","wan":"DHCP","lan":"192.168.102.1","mac":"28:EE:52:9C:A0:B9","brand":"TP-Link AC1900 Archer C80","building":"Main Hospital","floor":"Basement"},{"id":"r106","name":"PCU","location":"Poison Control","wan":"DHCP","lan":"192.168.103.1","mac":"4C:E6:76:5C:F8:E0","brand":"Buffalo 5CF8E0","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r107","name":"BOOM-Triage","location":"Boom Triage","wan":"DHCP","lan":"192.168.104.1","mac":"64:70:02:C2:D8:E6","brand":"TP-Link WR720N","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r108","name":"Finance_confe","location":"Finance Conference Room","wan":"DHCP","lan":"192.168.105.1","mac":"AC:15:A2:36:29:25","brand":"","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r109","name":"neuro_isolation","location":"Neurology Ward","wan":"DHCP","lan":"192.168.106.1","mac":"04:95:E6:A9:1C:C0","brand":"Tenda FH456","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r110","name":"MedConference","location":"IM CONTINUITY (3rd floor-OPD)","wan":"DHCP","lan":"192.168.107.1","mac":"48:F8:B3:45:FF:34","brand":"Cisco Linksys E900","building":"OPD Building","floor":"3rd Floor"},{"id":"r111","name":"ENT_Office","location":"ENT Office","wan":"DHCP","lan":"192.168.108.1","mac":"C0:56:27:2B:9E:86","brand":"CISCO Linksys E900","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r112","name":"ENT_Confe","location":"ENT Conference Room","wan":"DHCP","lan":"192.168.109.1","mac":"78:98:E8:6B:B6:1B","brand":"D-Link AC1200","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r113","name":"PsychOPD Wifi","location":"Cancer Center Subspec Clinic Room 4","wan":"DHCP","lan":"192.168.110.1","mac":"78:98:E8:6B:B6:1B","brand":"TP-Link TL-WR941HP","building":"Cancer Center","floor":"Ground / Unspecified"},{"id":"r114","name":"MSWD Wifi","location":"MSWD","wan":"DHCP (VLAN 120)","lan":"192.168.110.1","mac":"","brand":"D-LINK","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r115","name":"PCRWifi","location":"PCR 2nd Floor","wan":"DHCP","lan":"192.168.110.1","mac":"40:3F:8C:C3:B8:04","brand":"TP-Link Archer C80","building":"Main Hospital","floor":"2nd Floor"},{"id":"r116","name":"PsychOPD Wifi","location":"Psychiatry OPD","wan":"DHCP","lan":"192.168.110.1","mac":"","brand":"","building":"Psychiatry Complex","floor":"Ground / Unspecified"},{"id":"r117","name":"HighSierra2","location":"Psychiatry Building 3F","wan":"DHCP","lan":"192.168.111.1","mac":"D8:32:14:D2:3A:C0","brand":"Tenda N300 F3","building":"Psychiatry Complex","floor":"3rd Floor"},{"id":"r118","name":"ChiefNursingOffice","location":"Chief Nursing Office","wan":"DHCP","lan":"192.168.112.1","mac":"6C:5A:B0:01:D2:E2","brand":"TP-Link AC1900 Archer C80","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r119","name":"CAO","location":"CAO","wan":"DHCP","lan":"192.168.113.1","mac":"B0:A7:B9:F0:B9:0E","brand":"TP-Link AC1900 Archer C80","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r120","name":"Radiology","location":"Radiology","wan":"DHCP","lan":"192.168.114.1","mac":"6C:5A:B0:01:95:EF","brand":"TP-Link AC1900 Archer C80","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r121","name":"Surgery East","location":"Surgery East","wan":"DHCP","lan":"192.168.115.1","mac":"1C:61:B4:1E:CF:7A","brand":"TP-Link TL-WR840N","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r122","name":"Petro Tplink","location":"PETRO (Sir Randy)","wan":"DHCP","lan":"192.168.116.1","mac":"6c:5A:B0:01:A3:06","brand":"TP-Link AC1900 Archer C80","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r124","name":"BOOM/ boom_patient","location":"Boom Triage","wan":"DHCP","lan":"192.168.118.1","mac":"6c:5A:B0:01:93:c4","brand":"TP-Link AC1900 Archer C80","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r125","name":"PhilhealthUnit","location":"PhilHealth (Beside CAO)","wan":"DHCP","lan":"192.168.119.1","mac":"00:1a:ef:28:5e:2c","brand":"CDR King","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r126","name":"Xray TRAUMA","location":"XRAY TRAUMA","wan":"DHCP","lan":"192.168.120.1","mac":"60:A4:B7:20:65:EC","brand":"TPLink WR840N","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r127","name":"GUEST","location":"Pathology Head Office","wan":"DHCP","lan":"192.168.121.1","mac":"B0:A7:B9:7A:12:1E","brand":"TP-Link AC750","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r128","name":"Surgery Lounge","location":"Surgery Lounge (Main bldg, 2ndFlr.)","wan":"DHCP","lan":"192.168.122.1","mac":"B0:A7:B9:BF:F7:44","brand":"TP Link TL-WR840N","building":"Main Hospital","floor":"2nd Floor"},{"id":"r129","name":"PNCU","location":"PNCU","wan":"DHCP","lan":"192.168.123.1","mac":"B4:B0:24:56:FE:3C","brand":"TP-Link AC1900 Archer C80","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r130","name":"Garden","location":"Garden","wan":"DHCP","lan":"192.168.124.1","mac":"B4:B0:24:56:F3:F2","brand":"TP-Link AC1900 Archer C80","building":"Grounds \u0026 Cottages","floor":"Ground / Unspecified"},{"id":"r131","name":"HIMD_Stats","location":"HIMD-Statistics(sir darius)","wan":"DHCP","lan":"192.168.125.1","mac":"B4:B0:24:56:FE:4E","brand":"TP-Link AC1900 Archer C80","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r132","name":"PediaOPD","location":"Pedia OPD","wan":"DHCP","lan":"192.168.126.1","mac":"6C:5A:B0:6B:58:57","brand":"TP-Link AC1900 Archer C80","building":"OPD Building","floor":"Ground / Unspecified"},{"id":"r133","name":"IDB 2ND FLOOR","location":"IDB 2ND FLOOR","wan":"DHCP","lan":"192.168.127.1","mac":"B4:B0:24:56:FE:9F","brand":"TP-Link AC1900 Archer C80","building":"IDB","floor":"2nd Floor"},{"id":"r134","name":"IDB_1F","location":"IDB 1st Floor","wan":"DHCP","lan":"192.168.128.1","mac":"B4:B0:24:56:F3:F2","brand":"TP-Link AC1900 Archer C80","building":"IDB","floor":"1st Floor"},{"id":"r135","name":"IDB_Basement","location":"IDB Basement","wan":"DHCP","lan":"192.168.129.1","mac":"B4:B0:24:56:FE:39","brand":"TP-Link AC1900 Archer C80","building":"IDB","floor":"Basement"},{"id":"r136","name":"Flavier_5F","location":"Flavier 5th Floor","wan":"DHCP","lan":"192.168.130.1","mac":"B4:B0:24:56:FE:57","brand":"TP-Link AC1900 Archer C80","building":"Flavier Building","floor":"5th Floor"},{"id":"r137","name":"Flavier_4F","location":"Flavier 4th Floor","wan":"DHCP","lan":"192.168.131.1","mac":"6C:5A:B0:6B:58:6F","brand":"TP-Link AC1900 Archer C80","building":"Flavier Building","floor":"4th Floor"},{"id":"r138","name":"Flavier_2F","location":"Flavier 2nd Floor","wan":"DHCP","lan":"192.168.132.1","mac":"B4:B0:24:56:FE:72","brand":"TP-Link AC1900 Archer C80","building":"Flavier Building","floor":"2nd Floor"},{"id":"r139","name":"OR Main","location":"OR Main","wan":"DHCP","lan":"192.168.133.1","mac":"B4:B0:24:DD:D2:FD","brand":"TP-Link AC1900 Archer C80","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r140","name":"OR Corridor","location":"OR Corridor","wan":"DHCP","lan":"192.168.134.1","mac":"B4:B0:24:DD:D2:5E","brand":"TP-Link AC1900 Archer C80","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r141","name":"OR Extension","location":"MIS OFFICE","wan":"DHCP","lan":"192.168.135.1","mac":"B4:B0:24:DD:CD:4B","brand":"TP-Link AC1900 Archer C80","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r142","name":"Flavier4thPR","location":"COVID 4th Fl Flavier","wan":"DHCP","lan":"192.168.136.1","mac":"20:AA:4B:44:C8:E2","brand":"Cisco LinkSys","building":"Flavier Building","floor":"4th Floor"},{"id":"r143","name":"MIS_EXT","location":"MIS Programmer\u0027s Room","wan":"DHCP","lan":"192.168.137.1","mac":"","brand":"","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r144","name":"PharmacyOPD","location":"Pharmacy OPD","wan":"DHCP","lan":"192.168.138.1","mac":"E8:DE:27:8C:D1:83","brand":"TP-Link TL-WR741ND","building":"OPD Building","floor":"Ground / Unspecified"},{"id":"r145","name":"Stroke Ward","location":"Stroke Unit Ward","wan":"DHCP","lan":"192.168.139.1","mac":"00:27:19:EF:88:17","brand":"TP-Link WR340G","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r146","name":"BGHMC_HACT","location":"HACT","wan":"DHCP","lan":"192.168.140.1","mac":"A4:2B:B0:A2:24:74","brand":"TP-Link TL-WR841N","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r147","name":"Surgery_East","location":"Surgery East","wan":"DHCP","lan":"192.168.141.1","mac":"1C:61:B4:1E:CF:7A","brand":"TP-Link TL-WR840N","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r148","name":"Neuro_Isolation2","location":"Neuro Isolation (3rd Floor Flavier)","wan":"DHCP","lan":"192.168.142.1","mac":"1C:61:B4:1E:CF:48","brand":"TP-Link TL-WR840N","building":"Flavier Building","floor":"3rd Floor"},{"id":"r149","name":"Fammed_ER","location":"FAMMED ER","wan":"DHCP","lan":"192.168.143.1","mac":"B0:BE:76:A3:B6:14","brand":"TP-Link TL-WR940N","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r150","name":"Anatomic_RR","location":"Anatomic Reading Room","wan":"DHCP","lan":"192.168.144.1","mac":"0C:80:63:14:A1:BC","brand":"TP-Link TL-WR840N","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r151","name":"RehabMed2022","location":"Rehabilitation Medicine","wan":"","lan":"192.168.145.1","mac":"04:95:E6:57:95:68","brand":"Tenda f6","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r152","name":"OB DR Wifi","location":"OB Delivery Room","wan":"","lan":"192.168.146.1","mac":"B4:0F:3B:59:D4:18","brand":"Tenda f3","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r153","name":"RehabMed","location":"RehabMed OPD","wan":"DHCP","lan":"192.168.147.1","mac":"20:23:51:e3:BB:14","brand":"TpLink AX1500","building":"OPD Building","floor":"Ground / Unspecified"},{"id":"r155","name":"CM-Para","location":"CM Para (Main Lab)","wan":"DHCP","lan":"192.168.149.1","mac":"14:4D:67:18:BD:CC","brand":"Totolink - N300RT","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r156","name":"IDB FD/5G","location":"","wan":"DHCP","lan":"192.168.150.1","mac":"F4:28:53:78:8E:F4","brand":"Totolink A2004NS","building":"IDB","floor":"Ground / Unspecified"},{"id":"r157","name":"Acctg Wifi","location":"Accounting Office","wan":"DHCP","lan":"192.168.151.1","mac":"C4:6E:1F:37:6E:2D","brand":"TP-Link AC750","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r158","name":"OB-GYNE","location":"OB Conference Room","wan":"DHCP","lan":"192.168.152.1","mac":"00:5f:67:AD:1A:47","brand":"TPLINK ARCHER C80","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r159","name":"Planning","location":"Planning Unit","wan":"DHCP","lan":"192.168.153.1","mac":"C8:B3:73:36:4C:5A","brand":"Cisco E1200","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r160","name":"PathQuarter","location":"Pathology Doctors Quarter","wan":"DHCP","lan":"192.168.154.1","mac":"C4:71:54:00:8D:E4","brand":"TPLINK WR841N","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r161","name":"Nicu","location":"NICU","wan":"dhcp","lan":"192.168.155.1","mac":"30:68:93:9E:14:1C","brand":"TPLINK AC1200","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r162","name":"MCR","location":"MCR","wan":"dhcp","lan":"192.168.156.1","mac":"8C:90:2D:52:65:01","brand":"TPLINK AC1200","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r163","name":"OT_OPD","location":"Occupational Theraphy","wan":"dhcp","lan":"192.168.157.1","mac":"00:31:92:7C:46:CC","brand":"TP-Link TL-WR840N","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r164","name":"OPD_2nd Floor","location":"OPD CROWD (2nd Floor)","wan":"dhcp","lan":"192.168.158.1","mac":"B8:3A:08:1E:CC:60","brand":"TP-LINK N300","building":"OPD Building","floor":"2nd Floor"},{"id":"r166","name":"Engg_Wifi","location":"Engineering Office","wan":"DHCP","lan":"192.168.160.1","mac":"50:EB:F6:0A:C8:08","brand":"TUF Gaming AX5400","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r167","name":"IMLoungeWifi","location":"IM Lounge 1st Flr Flavier","wan":"DHCP","lan":"192.168.161.1","mac":"18:31:BF:E5:EA:70","brand":"ASUS RT-AC66U_B1","building":"Flavier Building","floor":"1st Floor"},{"id":"r180","name":"MMO","location":"MMO2","wan":"DHCP","lan":"192.168.174.1","mac":"14:4d:67:12:92:c8","brand":"TOTOLINK N200RE","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r181","name":"MMO","location":"MMO","wan":"DHCP","lan":"192.168.175.1","mac":"60:E3:27:AA:C5:96","brand":"TP-Link TL-WR740N","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r182","name":"Ortho_Accreditation","location":"Ortho OPD (2)","wan":"DHCP","lan":"192.168.176.1","mac":"B4:B0:24:DD:D7:48","brand":"TP-Link AC1900 Archer C80","building":"OPD Building","floor":"Ground / Unspecified"},{"id":"r183","name":"Physical_Fitness","location":"Physical Fitness 2nd Floor OPD","wan":"DHCP","lan":"192.168.177.1","mac":"C8:3A:35:CA:7d:88","brand":"Tenda f3","building":"OPD Building","floor":"2nd Floor"},{"id":"r184","name":"Billing_OPD","location":"Billing OPD","wan":"DHCP","lan":"192.168.177.1","mac":"B4:B0:24:07:CD:60","brand":"TP-Link TL-WR840N","building":"OPD Building","floor":"Ground / Unspecified"},{"id":"r185","name":"PedICUre","location":"PICU","wan":"DHCP","lan":"192.168.178.1","mac":"28:87:BA:83:59:55","brand":"TP-Link Archer C64","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r186","name":"Ped_Subspec02","location":"Pedia Subspecialty","wan":"DHCP","lan":"192.168.179.1","mac":"","brand":"TP-Link Archer C20","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r187","name":"OPD Office Wifi","location":"6th Floor","wan":"DHCP (VLAN 120)","lan":"192.168.180.1","mac":"60:32:B1:53:0C:6A","brand":"TP-Link TL-WR840N","building":"OPD Building","floor":"6th Floor"},{"id":"r188","name":"OPD-HEAD OFFICE","location":"OPD-HEAD OFFICE","wan":"DHCP","lan":"192.168.181.1","mac":"78:98:E8:5E:1A:67","brand":"D-Link DIRX1560","building":"OPD Building","floor":"Ground / Unspecified"},{"id":"r189","name":"Fammed2023","location":"Family Medicine Clinic M/F","wan":"DHCP","lan":"192.168.182.1","mac":"28:EE:52:4E:F6:02","brand":"TP-Link Archer C24","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r190","name":"MIS","location":"MIS OFFICE","wan":"DHCP","lan":"192.168.183.1","mac":"B4:B0:24:DD:D7:47","brand":"TP-LINK ARCHER C80","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r197","name":"PediaConWifi","location":"Pedia PR - 2F Flavier","wan":"DHCP","lan":"192.168.190.1","mac":"D8:32:14:97:83:D0","brand":"Tenda N300","building":"Flavier Building","floor":"2nd Floor"},{"id":"r198","name":"OpCenWifi","location":"","wan":"192.168.7.252","lan":"192.168.190.1","mac":"B0:95:75:05:E6:A3","brand":"TP-Link AC750","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r214","name":"OrthopedicsOffice","location":"Orthopedics Office OPD (6th fl)","wan":"","lan":"192.168.206.1","mac":"AC:84:C6:49:4B:60","brand":"TP-Link TL-WR841HP","building":"OPD Building","floor":"6th Floor"},{"id":"r215","name":"Malasakit_OPD","location":"Malasakit Center","wan":"","lan":"192.168.207.1","mac":"BC:07:1D:AF:0C:4C","brand":"TP-Link TL-WR840N","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r216","name":"MalasakitOffice_OPD","location":"Malasakit Office","wan":"","lan":"192.168.208.1","mac":"BC:07:1D:AF:0B:FA","brand":"TP-Link TL-WR840N","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r218","name":"AnesCafe Wifi","location":"Anesthesia Conference Room","wan":"DHCP","lan":"192.168.210.1","mac":"D8:32:14:5C:4A:30","brand":"Tenda N300","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r219","name":"AnesWifi","location":"Anesthesia Doctor\u0027s Lounge","wan":"10.1.2.231","lan":"192.168.211.1","mac":"48:F8:B3:45:FF:40","brand":"Cisco Linksys E900","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r220","name":"FamMed_telecon","location":"2nd Floor OPD Teleconference Room","wan":"DHCP","lan":"192.168.212.1","mac":"50:0F:F5:91:07:30","brand":"AC120 MU-MIMO","building":"OPD Building","floor":"2nd Floor"},{"id":"r221","name":"Pedia Transition","location":"Pedia Transition","wan":"DHCP","lan":"192.168.213.1","mac":"90:9A:4a:d3:34:60","brand":"Tp Link Archer C24","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r222","name":"MIS TP-Link","location":"MIS For Borrowing","wan":"","lan":"192.168.214.1","mac":"","brand":"","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r223","name":"Medicine","location":"Internal Medicine","wan":"dhcp","lan":"192.168.215.1","mac":"AC:15:A2:36:22:BC","brand":"AC1900","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r224","name":"IM_Residents\u0027 Quarter","location":"IM Residents\u0027Quarter","wan":"DHCP","lan":"192.168.216.1","mac":"10:FE:ED:C6:8B:66","brand":"TP-Link MR3420","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r225","name":"ER_Residents\u0027 Quarter","location":"ER Residents\u0027 Quarter","wan":"DHCP","lan":"192.168.217.1","mac":"B0:BE:76:17:CE:44","brand":"TP-LINK WR8040","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r226","name":"Pedia Ward","location":"2nd Floor Flavier Pedia Ward","wan":"dhcp","lan":"192.168.218.1","mac":"AC:15:A2:36:28:FE","brand":"TP-Link Archer C80","building":"Flavier Building","floor":"2nd Floor"},{"id":"r227","name":"OncoOPD","location":"ONCO OPD","wan":"DHCP","lan":"192.168.219.1","mac":"AC:15:A2:36:29:94","brand":"TP-Link Archer C80","building":"Cancer Center","floor":"Ground / Unspecified"},{"id":"r228","name":"OPD_3rd Floor","location":"OPD 3rd Floor (Admitting)","wan":"DHCP","lan":"192.168.220.1","mac":"C8:3A:35:32:67:98","brand":"Tenda W316R","building":"OPD Building","floor":"3rd Floor"},{"id":"r229","name":"ODTRC Wifi","location":"ODTRC 2nd Flr","wan":"DHCP","lan":"192.168.221.1","mac":"40:3F:8C:C3:B7:CE","brand":"TP-LINK AC1900","building":"ODTRC","floor":"2nd Floor"},{"id":"r230","name":"Surgery ER","location":"TRAUMA ER","wan":"DHCP","lan":"192.168.222.1","mac":"","brand":"","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r231","name":"Cottage_Wifi","location":"Dr. Cottage","wan":"DHCP","lan":"192.168.223.1","mac":"00:1F:1F:5E:1F:DD","brand":"EDIMAX 3g-6200N","building":"Grounds \u0026 Cottages","floor":"Ground / Unspecified"},{"id":"r232","name":"ERRoom13","location":"Flavier","wan":"","lan":"192.168.224.1","mac":"9C:A2:F4:99:26:96","brand":"TP LINK AC1200","building":"Flavier Building","floor":"Ground / Unspecified"},{"id":"r233","name":"Pharma Extension","location":"Pharmacy Extension","wan":"DHCP","lan":"192.168.225.1","mac":"28:D1:27:99:D7:0B","brand":"Xiaomi Mi Router AX1800","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r234","name":"Main Pharmacy","location":"Main Pharmacy","wan":"DHCP","lan":"192.168.226.1","mac":"5C:02:14:88:C8:2A","brand":"Xiaomi Mi Router 4C R4CM","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r235","name":"COA","location":"COA","wan":"DHCP","lan":"192.168.227.1","mac":"9C:A2:F4:48:61:FA","brand":"TP-LINK Archer C64","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r236","name":"Pulmo SPR","location":"Pulmonary (SPR)","wan":"DHCP","lan":"192.168.228.1","mac":"AC:15:A2:36:2B:5F","brand":"Archer C80","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r237","name":"PulmoFlav3rd","location":"Pulmonary (3rd Floor Flavier)","wan":"DHCP","lan":"192.168.229.1","mac":"AC:15:A2:36:2A:D5","brand":"Archer C80","building":"Flavier Building","floor":"3rd Floor"},{"id":"r238","name":"EHS_Fammed","location":"Femployees Health (OPD)","wan":"DHCP","lan":"192.168.230.1","mac":"D8:0D:17:2B:A4:B6","brand":"TP-LINK TL-WR940N","building":"OPD Building","floor":"Ground / Unspecified"},{"id":"r239","name":"WCPU","location":"WCPU","wan":"DHCP","lan":"192.168.231.1","mac":"","brand":"LB-LINK","building":"Psychiatry Complex","floor":"Ground / Unspecified"},{"id":"r240","name":"PediaER","location":"ER Pedia","wan":"DHCP","lan":"192.168.232.1","mac":"C8:D7:19:96:1D:EB","brand":"Cisco Linksys E900","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r241","name":"SurgeryWestWifi","location":"Surgery West","wan":"DHCP","lan":"192.168.233.1","mac":"AC:15:A2:38:42:A3","brand":"Archer C24","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r242","name":"Finance Wifi","location":"Finance Office","wan":"DHCP","lan":"192.168.234.1","mac":"34:0A:33:80:E5:30","brand":"D-Link DIRX1560","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r243","name":"Surgery ER Tplink","location":"Er Trauma","wan":"DHCP","lan":"192.168.235.1","mac":"64:66:B3:3A:DA:0C","brand":"TPLINK ARCHER7","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r245","name":"Mainlab_Head","location":"LABORATORY HEAD OFFICE","wan":"DHCP","lan":"192.168.237.1","mac":"9C:9D:7E:E9:C9:0D","brand":"MI ROUTER 4A","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r246","name":"BAC 3 Conference OPD","location":"BAC 3 OPD 3rd Floor","wan":"DHCP","lan":"192.168.238.1","mac":"5C:62:8B:4E:D2:89","brand":"TP-Link Archer C64","building":"OPD Building","floor":"3rd Floor"},{"id":"r247","name":"Med 4th FLV Station 3","location":"Medical 4th Floor Flavier Station 3","wan":"DHCP","lan":"192.168.239.1","mac":"5C:62:8B:94:80:87","brand":"TP-LINK Archer C80","building":"Flavier Building","floor":"4th Floor"},{"id":"r248","name":"Family Medicine Office","location":"Family Medicine Office (OPD)","wan":"DHCP","lan":"192.168.240.1","mac":"78:8C:B5:DE:8C:FF","brand":"TP-LINK Archer AX23","building":"OPD Building","floor":"Ground / Unspecified"},{"id":"r249","name":"Family Medicine Conference Room","location":"Family Medicine Conference Room (OPD)","wan":"DHCP","lan":"192.168.241.1","mac":"78:8C:B5:DE:7C:EE","brand":"TP-LINK Archer AX23","building":"OPD Building","floor":"Ground / Unspecified"},{"id":"r250","name":"OB-OPD 2nd Flr","location":"Obstetrics (2nd Flr-OPD)","wan":"DHCP","lan":"192.168.242.1","mac":"AC:15:A2:36:29:88","brand":"TP-LINK Archer C80","building":"OPD Building","floor":"2nd Floor"},{"id":"r251","name":"KABSAT","location":"Cancer Center Kabsat","wan":"DHCP","lan":"192.168.243.1","mac":"78:98:E8:77:89:FB","brand":"D-Link DIR-X1560","building":"Cancer Center","floor":"Ground / Unspecified"},{"id":"r252","name":"(W)e_(C)an_ (P)rotect _(U)","location":"WCPU (Psyche Complex)","wan":"DHCP","lan":"192.168.244.1","mac":"48:22:54:15:51:96","brand":"TP-LINK Archer C80","building":"Psychiatry Complex","floor":"Ground / Unspecified"},{"id":"r253","name":"[W]e_[C]an_[P]rotect_[U]","location":"WCPU (Flavier)","wan":"DHCP","lan":"192.168.245.1","mac":"48:22:54:15:4C:0E","brand":"TP-LINK Archer C81","building":"Flavier Building","floor":"Ground / Unspecified"},{"id":"r254","name":"HESU Wifi","location":"HESU (Pink Room)","wan":"","lan":"192.168.246.1","mac":"D8:32:14:3A:D5:50","brand":"TENDA AC1200","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r255","name":"PLDTMyDSLBiz","location":"CMPS Office","wan":"DHCP","lan":"192.168.247.1","mac":"","brand":"PLDTMyDSL","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r256","name":"BGHMC WIFI","location":"mis office","wan":"DHCP","lan":"192.168.248.1","mac":"B4:B0:24:DD:D7:47","brand":"TP LINK ARCHER C80","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r257","name":"PT TB-DOTS","location":"Physical Therapy TBDOTS","wan":"DHCP","lan":"192.168.249.1","mac":"C8:3A:35:34:E4:B0","brand":"Tenda_34E4B0","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r258","name":"Anatomic Wifi","location":"Anatomic Pathology","wan":"DHCP","lan":"192.168.250.1","mac":"C4:71:54:00:8F:86","brand":"TP-LINK WR841","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r259","name":"Nephrology","location":"Nephrology Section","wan":"DHCP","lan":"192.168.251.1","mac":"3c:52:A1:0F:86:A2","brand":"TP LINK 86A2","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r261","name":"TB_Lab","location":"TB LAB","wan":"DHCP","lan":"192.168.253.1","mac":"B0:A7:B9:EF:C3:1E","brand":"TP-Link TL-WR840N","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r262","name":"TBDots Wifi","location":"TBDOTS","wan":"DHCP","lan":"192.168.254.1","mac":"30:68:93:62:AA:36","brand":"TP-LINK AC1900 ARCHER C80","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r263","name":"Orthopedic Ward","location":"Orthopedic Ward Doctors Quarter","wan":"DHCP","lan":"192.168.254.1","mac":"3C:CD:57:79:EA:8C","brand":"Mi Router 4C","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r265","name":"EGD_Wifi","location":"EGD Main","wan":"DHCP","lan":"172.16.1.1","mac":"6C:5A:B0:D5:E9:EC","brand":"TP-Link AX3000","building":"Main Hospital","floor":"Ground / Unspecified"},{"id":"r266","name":"CC Ward","location":"Cancer Center","wan":"","lan":"","mac":"","brand":"","building":"Cancer Center","floor":"Ground / Unspecified"},{"id":"r267","name":"HEMB Wifi","location":"HEMB (OPD 4th fl)","wan":"DHCP (VLAN120)","lan":"","mac":"","brand":"CDR King","building":"OPD Building","floor":"4th Floor"}];
+
+const BUILDING_ORDER = ["Main Hospital","OPD Building","Flavier Building","Cancer Center","Psychiatry Complex","ODTRC","IDB","Grounds & Cottages"];
+const FLOOR_ORDER = ["Basement","Ground / Unspecified","1st Floor","2nd Floor","3rd Floor","4th Floor","5th Floor","6th Floor"];
+const LS_KEY = "pingy-netmap-v1";
+
+/* ═══ State ═══ */
+let state = { assign:{}, scenarios:{} };   // assign: routerId -> {building,floor}; scenarios: key -> {pos:{}, edges:[], view:{x,y,s}}
+try { const s = localStorage.getItem(LS_KEY); if (s) state = JSON.parse(s); } catch(e){}
+state.assign = state.assign || {}; state.scenarios = state.scenarios || {};
+function save(){ try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch(e){} }
+
+function assignOf(r){ return state.assign[r.id] || { building: r.building, floor: r.floor }; }
+function keyOf(b,f){ return b + "||" + f; }
+function routersIn(key){ return ROUTERS.filter(r => { const a = assignOf(r); return keyOf(a.building,a.floor) === key; }); }
+function scen(key){
+  if (!state.scenarios[key]) state.scenarios[key] = { pos:{}, edges:[], view:{x:40,y:40,s:1} };
+  const sc = state.scenarios[key];
+  sc.pos = sc.pos || {}; sc.edges = sc.edges || []; sc.view = sc.view || {x:40,y:40,s:1};
+  return sc;
+}
+
+let currentKey = null;
+let selectedNode = null;
+
+/* ═══ Sidebar ═══ */
+const listEl = document.getElementById("scenario-list");
+function buildSidebar(){
+  listEl.innerHTML = "";
+  const counts = {};
+  ROUTERS.forEach(r => { const a = assignOf(r); const k = keyOf(a.building,a.floor); counts[k] = (counts[k]||0)+1; });
+  BUILDING_ORDER.forEach(b => {
+    const floors = FLOOR_ORDER.filter(f => counts[keyOf(b,f)]);
+    if (!floors.length) return;
+    const g = document.createElement("div");
+    g.className = "bgroup open";
+    g.innerHTML = '<div class="bname"><span class="arrow">▶</span>' + b + '</div><div class="floors"></div>';
+    g.querySelector(".bname").addEventListener("click", () => g.classList.toggle("open"));
+    const fl = g.querySelector(".floors");
+    floors.forEach(f => {
+      const k = keyOf(b,f);
+      const it = document.createElement("div");
+      it.className = "floor-item" + (k === currentKey ? " active" : "");
+      it.dataset.key = k;
+      it.innerHTML = "<span>" + f + "</span><span class='count'>" + counts[k] + "</span>";
+      it.addEventListener("click", () => loadScenario(k));
+      fl.appendChild(it);
+    });
+    listEl.appendChild(g);
+  });
+}
+
+/* ═══ Canvas / viewport ═══ */
+const wrap = document.getElementById("canvas-wrap");
+const viewport = document.getElementById("viewport");
+const nodesEl = document.getElementById("nodes");
+const edgesEl = document.getElementById("edges");
+let view = { x: 40, y: 40, s: 1 };
+function applyView(){
+  viewport.style.transform = "translate(" + view.x + "px," + view.y + "px) scale(" + view.s + ")";
+  const sc = scen(currentKey); sc.view = { x: view.x, y: view.y, s: view.s }; save();
+}
+
+/* ═══ Scenario rendering ═══ */
+function loadScenario(key){
+  currentKey = key;
+  selectedNode = null;
+  closeDetails();
+  const sc = scen(key);
+  view = { x: sc.view.x, y: sc.view.y, s: sc.view.s };
+  const parts = key.split("||");
+  document.getElementById("crumb").textContent = parts[0] + " — " + parts[1];
+  document.querySelectorAll(".floor-item").forEach(i => i.classList.toggle("active", i.dataset.key === key));
+  renderNodes();
+  applyView();
+  applySearch();
+}
+
+function defaultPos(i){        // grid to the right of the device node
+  const col = i % 4, row = Math.floor(i / 4);
+  return { x: 320 + col * 230, y: 40 + row * 120 };
+}
+
+function nodeEl(id){ return nodesEl.querySelector('[data-id="' + CSS.escape(id) + '"]'); }
+
+/* ═══ Probe status ═══════════════════════════════════════════════════════
+   The page cannot probe anything itself — browsers have no raw sockets, so
+   ICMP is off the table entirely. Status is produced out-of-band (see
+   probe-status.ps1, and eventually the widget) and dropped in here as JSON:
+
+     { "generated": "<ISO8601>",
+       "local_subnets": ["192.168.0.0/24"],
+       "hosts": { "192.168.0.1": { "state": "up", "rtt_ms": 1.2 } } }
+
+   `state` is one of up | down | unknown. The three-way split is the whole
+   point: "unknown" means the host sits outside every local subnet, so it was
+   never probed and we assert nothing about it. Collapsing that into "down"
+   would mark ~206 of 207 routers as failed from any single machine. */
+let STATUS = null;
+
+function routerKey(r){
+  const a = assignOf(r);
+  return a.building + "||" + a.floor + "||" + r.name;
+}
+
+/* An optional `routers` list names what was actually probed. It matters
+   because several routers can share a LAN gateway: without it, a result for
+   192.168.0.1 would be attributed to all three routers claiming that address,
+   asserting reachability for two we never tested. */
+function statusAllows(r){
+  if (!STATUS.routers) return true;             // inventory scope: attribute freely
+  if (!STATUS._allow) {
+    STATUS._allow = new Set(STATUS.routers.map(
+      x => x.building + "||" + x.floor + "||" + x.name));
+  }
+  return STATUS._allow.has(routerKey(r));
+}
+
+function statusOf(nodeId){
+  if (!STATUS || nodeId === "device") return null;
+  const r = ROUTERS.find(x => x.id === nodeId);
+  if (!r || !r.lan || !statusAllows(r)) return null;
+  return STATUS.hosts[r.lan] || null;
+}
+
+function applyStatus(){
+  nodesEl.querySelectorAll(".node").forEach(n => {
+    const st = statusOf(n.dataset.id);
+    n.classList.remove("st-up", "st-down", "st-unknown");
+    if (st) n.classList.add("st-" + st.state);
+    // The badge names what the wire is doing, not merely that it exists.
+    // "CONNECTED" is only true when something answered at the other end.
+    const badge = n.querySelector(".badge");
+    if (badge) {
+      badge.textContent = !st ? "CONNECTED"
+        : st.state === "down"    ? "UNREACHABLE"
+        : st.state === "unknown" ? "NOT VERIFIED"
+        : "CONNECTED";
+    }
+
+    const r = ROUTERS.find(x => x.id === n.dataset.id);
+    if (r) {
+      const base = r.location + (r.lan ? " · " + r.lan : "");
+      let note = "";
+      if (st && st.state === "up")      note = " · " + (st.rtt_ms != null ? st.rtt_ms + " ms" : "up");
+      else if (st && st.state === "down")    note = " · no reply";
+      else if (st && st.state === "unknown") note = " · not reachable from here";
+      n.querySelector(".sub").textContent = base + note;
+    }
+  });
+  const bar = document.getElementById("status-bar");
+  bar.classList.toggle("on", !!STATUS);
+  if (STATUS) {
+    // Count via statusOf so the tally is exactly the set of nodes we colored --
+    // and so it agrees with what probe-status.ps1 reports. Both are in routers,
+    // never addresses.
+    const counts = { up: 0, down: 0, unknown: 0 };
+    ROUTERS.forEach(r => { const s = statusOf(r.id); if (s && s.state in counts) counts[s.state]++; });
+    const when = STATUS.generated ? new Date(STATUS.generated) : null;
+    const age = when && !isNaN(when) ? " · " + when.toLocaleTimeString() : "";
+    // Under "wired" scope only routers with a wire were probed, so a canvas of
+    // uncolored nodes is the expected result rather than a failure to load.
+    const scope = STATUS.scope === "wired" ? " · wired only" : "";
+    document.getElementById("status-age").textContent =
+      counts.up + " up · " + counts.down + " down · " + counts.unknown + " unknown" + scope + age;
+  }
+}
+
+function loadStatusText(text){
+  let parsed;
+  try { parsed = JSON.parse(text); }
+  catch (e) { alert("Not valid JSON: " + e.message); return; }
+  if (!parsed || typeof parsed.hosts !== "object" || parsed.hosts === null) {
+    alert('Expected an object with a "hosts" map — see probe-status.ps1.');
+    return;
+  }
+  STATUS = parsed;
+  renderNodes();
+}
+
+document.getElementById("btn-status").addEventListener("click",
+  () => document.getElementById("status-file").click());
+document.getElementById("status-file").addEventListener("change", ev => {
+  const f = ev.target.files[0];
+  if (!f) return;
+  const rd = new FileReader();
+  rd.onload = () => loadStatusText(rd.result);
+  rd.readAsText(f);
+  ev.target.value = "";   // re-selecting the same file must re-fire change
+});
+document.getElementById("btn-clear-status").addEventListener("click", () => {
+  STATUS = null; renderNodes();
+});
+
+// Drag-and-drop is the fast path: re-run the probe script, drag the file back.
+window.addEventListener("dragover", ev => {
+  ev.preventDefault(); document.body.classList.add("dropping");
+});
+window.addEventListener("dragleave", ev => {
+  if (ev.relatedTarget === null) document.body.classList.remove("dropping");
+});
+window.addEventListener("drop", ev => {
+  ev.preventDefault(); document.body.classList.remove("dropping");
+  const f = ev.dataTransfer.files[0];
+  if (!f) return;
+  const rd = new FileReader();
+  rd.onload = () => loadStatusText(rd.result);
+  rd.readAsText(f);
+});
+
+function renderNodes(){
+  nodesEl.innerHTML = "";
+  const sc = scen(currentKey);
+  const routers = routersIn(currentKey);
+
+  // device node
+  const dev = document.createElement("div");
+  dev.className = "node device"; dev.dataset.id = "device";
+  const dp = sc.pos["device"] || { x: 40, y: 60 };
+  dev.style.left = dp.x + "px"; dev.style.top = dp.y + "px";
+  dev.innerHTML = '<div class="head"><div class="icon">💻</div><div class="title">This Device</div></div>' +
+                  '<div class="sub">drag the ● port to a router to connect</div>' +
+                  '<div class="port out" data-port="out"></div>';
+  nodesEl.appendChild(dev);
+
+  routers.forEach((r, i) => {
+    const p = sc.pos[r.id] || defaultPos(i);
+    const n = document.createElement("div");
+    n.className = "node"; n.dataset.id = r.id;
+    n.style.left = p.x + "px"; n.style.top = p.y + "px";
+    n.innerHTML = '<div class="badge">CONNECTED</div>' +
+      '<div class="head"><div class="icon">📶</div><div class="title"></div><div class="pip"></div></div>' +
+      '<div class="sub"></div>' +
+      '<div class="port in" data-port="in"></div><div class="port out" data-port="out"></div>';
+    n.querySelector(".title").textContent = r.name;
+    n.querySelector(".sub").textContent = r.location + (r.lan ? " · " + r.lan : "");
+    nodesEl.appendChild(n);
+  });
+  refreshConnected();
+  applyStatus();
+  drawEdges();
+}
+
+function refreshConnected(){
+  const sc = scen(currentKey);
+  nodesEl.querySelectorAll(".node").forEach(n => {
+    n.classList.toggle("connected", sc.edges.some(e => e.to === n.dataset.id));
+  });
+}
+
+/* ═══ Edges ═══ */
+function portCenter(node, sel){
+  const port = node.querySelector(sel);
+  if (!port) return null;
+  return {
+    x: node.offsetLeft + port.offsetLeft + port.offsetWidth / 2,
+    y: node.offsetTop + port.offsetTop + port.offsetHeight / 2
+  };
+}
+function bezier(a, b){
+  const dx = Math.max(50, Math.abs(b.x - a.x) / 2);
+  return "M" + a.x + "," + a.y + " C" + (a.x + dx) + "," + a.y + " " + (b.x - dx) + "," + b.y + " " + b.x + "," + b.y;
+}
+function drawEdges(tempPath){
+  const sc = scen(currentKey);
+  let svg = "";
+  sc.edges.forEach((e, idx) => {
+    const from = nodeEl(e.from), to = nodeEl(e.to);
+    if (!from || !to) return;
+    const a = portCenter(from, ".port.out"), b = portCenter(to, ".port.in");
+    if (!a || !b) return;
+    // An edge carries the state of the router it points at, so a bad link
+    // reads as bad end-to-end rather than only at the node.
+    const st = statusOf(e.to);
+    const cls = "edge" + (st ? " st-" + st.state : "");
+    svg += '<path class="' + cls + '" data-idx="' + idx + '" d="' + bezier(a, b) + '"><title>click to disconnect</title></path>';
+  });
+  if (tempPath) svg += '<path class="temp" d="' + tempPath + '"/>';
+  edgesEl.innerHTML = svg;
+  edgesEl.querySelectorAll("path.edge").forEach(p => {
+    p.addEventListener("mousedown", ev => ev.stopPropagation());
+    p.addEventListener("click", ev => {
+      ev.stopPropagation();
+      const sc2 = scen(currentKey);
+      sc2.edges.splice(parseInt(p.dataset.idx, 10), 1);
+      save(); refreshConnected(); drawEdges(); refreshDetails();
+    });
+  });
+}
+
+/* ═══ Interaction: pan / zoom / node drag / connect ═══ */
+function toWorld(ev){
+  const r = wrap.getBoundingClientRect();
+  return { x: (ev.clientX - r.left - view.x) / view.s, y: (ev.clientY - r.top - view.y) / view.s };
+}
+
+let drag = null;   // {type:"pan"|"node"|"wire", ...}
+
+wrap.addEventListener("mousedown", ev => {
+  const port = ev.target.closest(".port");
+  const node = ev.target.closest(".node");
+  if (port && node && port.dataset.port === "out") {
+    const a = portCenter(node, ".port.out");
+    drag = { type: "wire", from: node.dataset.id, a: a };
+    ev.preventDefault();
+    return;
+  }
+  if (node) {
+    const w = toWorld(ev);
+    drag = { type: "node", id: node.dataset.id, dx: w.x - node.offsetLeft, dy: w.y - node.offsetTop, moved: false };
+    ev.preventDefault();
+    return;
+  }
+  drag = { type: "pan", sx: ev.clientX, sy: ev.clientY, ox: view.x, oy: view.y };
+});
+
+window.addEventListener("mousemove", ev => {
+  if (!drag) return;
+  if (drag.type === "pan") {
+    view.x = drag.ox + (ev.clientX - drag.sx);
+    view.y = drag.oy + (ev.clientY - drag.sy);
+    applyView();
+  } else if (drag.type === "node") {
+    const n = nodeEl(drag.id);
+    if (!n) return;
+    const w = toWorld(ev);
+    n.style.left = (w.x - drag.dx) + "px";
+    n.style.top = (w.y - drag.dy) + "px";
+    drag.moved = true;
+    drawEdges();
+  } else if (drag.type === "wire") {
+    const w = toWorld(ev);
+    drawEdges(bezier(drag.a, w));
+  }
+});
+
+window.addEventListener("mouseup", ev => {
+  if (!drag) return;
+  if (drag.type === "node") {
+    const n = nodeEl(drag.id);
+    if (n) {
+      const sc = scen(currentKey);
+      sc.pos[drag.id] = { x: n.offsetLeft, y: n.offsetTop };
+      save();
+      if (!drag.moved && drag.id !== "device") openDetails(drag.id);
+      if (!drag.moved) selectNode(drag.id);
+    }
+  } else if (drag.type === "wire") {
+    const target = ev.target.closest(".node");
+    if (target && target.dataset.id !== drag.from && target.dataset.id !== "device") {
+      const sc = scen(currentKey);
+      const dup = sc.edges.some(e => e.from === drag.from && e.to === target.dataset.id);
+      if (!dup) sc.edges.push({ from: drag.from, to: target.dataset.id });
+      save(); refreshConnected(); refreshDetails();
+    }
+    drawEdges();
+  }
+  drag = null;
+});
+
+wrap.addEventListener("wheel", ev => {
+  ev.preventDefault();
+  const r = wrap.getBoundingClientRect();
+  const mx = ev.clientX - r.left, my = ev.clientY - r.top;
+  const old = view.s;
+  view.s = Math.min(2.5, Math.max(0.25, view.s * (ev.deltaY < 0 ? 1.12 : 0.89)));
+  view.x = mx - (mx - view.x) * (view.s / old);
+  view.y = my - (my - view.y) * (view.s / old);
+  applyView();
+}, { passive: false });
+
+function selectNode(id){
+  selectedNode = id;
+  nodesEl.querySelectorAll(".node").forEach(n => n.classList.toggle("selected", n.dataset.id === id));
+}
+
+/* ═══ Details panel ═══ */
+const detailsEl = document.getElementById("details");
+function closeDetails(){ detailsEl.classList.remove("open"); detailsEl.innerHTML = ""; }
+function refreshDetails(){ if (detailsEl.classList.contains("open") && selectedNode && selectedNode !== "device") openDetails(selectedNode); }
+function openDetails(id){
+  const r = ROUTERS.find(x => x.id === id);
+  if (!r) return;
+  const a = assignOf(r);
+  const sc = scen(currentKey);
+  const connected = sc.edges.some(e => e.to === id);
+  detailsEl.innerHTML =
+    '<span class="close">✕</span><h3></h3><div class="loc"></div>' +
+    '<dl><dt>LAN gateway</dt><dd class="d-lan"></dd>' +
+    '<dt>WAN</dt><dd class="d-wan"></dd>' +
+    '<dt>Wifi MAC</dt><dd class="d-mac"></dd>' +
+    '<dt>Brand / model</dt><dd class="d-brand"></dd></dl>' +
+    '<div class="conn-state' + (connected ? " yes" : "") + '">' + (connected ? "● Connected in this scenario" : "○ Not connected") + '</div>' +
+    (connected ? '<button class="disconnect">Disconnect</button>' : '') +
+    '<div class="sec"><label>Building</label><select class="sel-b"></select>' +
+    '<label>Floor</label><select class="sel-f"></select></div>';
+  detailsEl.querySelector("h3").textContent = r.name;
+  detailsEl.querySelector(".loc").textContent = r.location;
+  detailsEl.querySelector(".d-lan").textContent = r.lan || "—";
+  detailsEl.querySelector(".d-wan").textContent = r.wan || "—";
+  detailsEl.querySelector(".d-mac").textContent = r.mac || "—";
+  detailsEl.querySelector(".d-brand").textContent = r.brand || "—";
+  const selB = detailsEl.querySelector(".sel-b"), selF = detailsEl.querySelector(".sel-f");
+  BUILDING_ORDER.forEach(b => selB.add(new Option(b, b, false, b === a.building)));
+  FLOOR_ORDER.forEach(f => selF.add(new Option(f, f, false, f === a.floor)));
+  function reassign(){
+    state.assign[r.id] = { building: selB.value, floor: selF.value };
+    const sc2 = scen(currentKey);
+    sc2.edges = sc2.edges.filter(e => e.from !== r.id && e.to !== r.id);
+    delete sc2.pos[r.id];
+    save(); buildSidebar();
+    if (keyOf(selB.value, selF.value) !== currentKey) { closeDetails(); renderNodes(); }
+  }
+  selB.addEventListener("change", reassign);
+  selF.addEventListener("change", reassign);
+  detailsEl.querySelector(".close").addEventListener("click", closeDetails);
+  const db = detailsEl.querySelector(".disconnect");
+  if (db) db.addEventListener("click", () => {
+    const sc2 = scen(currentKey);
+    sc2.edges = sc2.edges.filter(e => e.to !== id);
+    save(); refreshConnected(); drawEdges(); openDetails(id);
+  });
+  detailsEl.classList.add("open");
+}
+
+/* ═══ Search ═══ */
+const searchEl = document.getElementById("search");
+function applySearch(){
+  const q = searchEl.value.trim().toLowerCase();
+  document.querySelectorAll(".floor-item").forEach(it => {
+    if (!q) { it.classList.remove("hidden"); return; }
+    const k = it.dataset.key;
+    const hit = k.toLowerCase().includes(q) || routersIn(k).some(r => (r.name + " " + r.location).toLowerCase().includes(q));
+    it.classList.toggle("hidden", !hit);
+  });
+  nodesEl.querySelectorAll(".node").forEach(n => {
+    if (!q || n.dataset.id === "device") { n.classList.remove("dim"); return; }
+    const r = ROUTERS.find(x => x.id === n.dataset.id);
+    const hit = r && (r.name + " " + r.location).toLowerCase().includes(q);
+    n.classList.toggle("dim", !hit);
+  });
+}
+searchEl.addEventListener("input", applySearch);
+
+/* ═══ Toolbar ═══ */
+document.getElementById("btn-reset").addEventListener("click", () => {
+  const sc = scen(currentKey);
+  sc.pos = {}; sc.view = { x: 40, y: 40, s: 1 };
+  view = { x: 40, y: 40, s: 1 };
+  save(); renderNodes(); applyView();
+});
+document.getElementById("btn-export").addEventListener("click", () => {
+  const out = { generated: new Date().toISOString(), source: "Wifi Routers update me.xlsx", scenarios: [] };
+  const keys = {};
+  ROUTERS.forEach(r => { const a = assignOf(r); keys[keyOf(a.building,a.floor)] = true; });
+  Object.keys(keys).sort().forEach(k => {
+    const parts = k.split("||");
+    const sc = state.scenarios[k] || { edges: [] };
+    out.scenarios.push({
+      building: parts[0], floor: parts[1],
+      routers: routersIn(k).map(r => ({ name: r.name, location: r.location, lan: r.lan, wan: r.wan, mac: r.mac, brand: r.brand })),
+      connections: (sc.edges || []).map(e => ({
+        from: e.from === "device" ? "device" : (ROUTERS.find(x => x.id === e.from) || {}).name,
+        to: (ROUTERS.find(x => x.id === e.to) || {}).name
+      }))
+    });
+  });
+  const blob = new Blob([JSON.stringify(out, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "pingy-network-scenarios.json";
+  a.click();
+  URL.revokeObjectURL(a.href);
+});
+
+/* ═══ Boot ═══ */
+buildSidebar();
+const firstItem = document.querySelector(".floor-item");
+if (firstItem) loadScenario(firstItem.dataset.key);
+</script>
+</body>
+</html>
