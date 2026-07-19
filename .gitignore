@@ -106,3 +106,17 @@ infra/docker/.volumes/
 # --- Project-local ------------------------------------------------------
 /tmp/
 /scratch/
+
+# --- Secrets: never commit ----------------------------------------------
+# The router spreadsheet carries live credentials (SSID Password, Router
+# Username, Router Password columns). Only the non-credential columns were
+# ever extracted into prototypes/network-map.html; the workbook itself must
+# stay out of git — history survives deletion, and a push is a publication.
+*.xlsx
+*.xls
+
+# --- Generated / local noise --------------------------------------------
+# probe-status.ps1 output: a point-in-time reachability snapshot of whichever
+# network the operator happened to be on. Regenerate it, don't commit it.
+prototypes/status.json
+*.stackdump
