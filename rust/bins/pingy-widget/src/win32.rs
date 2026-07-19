@@ -86,11 +86,47 @@ pub struct PaintStruct {
     pub rgb_reserved: [u8; 32],
 }
 
+/// `DRAWITEMSTRUCT` — the owner-draw callback payload (`WM_DRAWITEM`). The
+/// dialog's buttons are `BS_OWNERDRAW` so they paint in the widget's dark
+/// palette instead of the system's light button chrome.
+#[repr(C)]
+pub struct DrawItemStruct {
+    pub ctl_type: u32,
+    pub ctl_id: u32,
+    pub item_id: u32,
+    pub item_action: u32,
+    pub item_state: u32,
+    pub hwnd_item: Hwnd,
+    pub hdc: Hdc,
+    pub rc_item: Rect,
+    pub item_data: usize,
+}
+
 // ---- window/class styles --------------------------------------------------
 pub const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
 pub const WS_POPUP: u32 = 0x8000_0000;
 pub const WS_THICKFRAME: u32 = 0x0004_0000;
 pub const WS_VISIBLE: u32 = 0x1000_0000;
+pub const WS_CHILD: u32 = 0x4000_0000;
+/// Keeps the parent's `WM_PAINT` from painting over its child controls.
+pub const WS_CLIPCHILDREN: u32 = 0x0200_0000;
+pub const WS_TABSTOP: u32 = 0x0001_0000;
+pub const WS_VSCROLL: u32 = 0x0020_0000;
+pub const WS_CAPTION: u32 = 0x00C0_0000;
+pub const WS_SYSMENU: u32 = 0x0008_0000;
+pub const WS_EX_DLGMODALFRAME: u32 = 0x0000_0001;
+pub const WS_EX_CONTROLPARENT: u32 = 0x0001_0000;
+/// Class style — without it a window never receives `WM_LBUTTONDBLCLK`.
+pub const CS_DBLCLKS: u32 = 0x0008;
+
+// ---- control styles -------------------------------------------------------
+pub const ES_AUTOHSCROLL: u32 = 0x0080;
+pub const ES_MULTILINE: u32 = 0x0004;
+pub const ES_WANTRETURN: u32 = 0x1000;
+pub const BS_OWNERDRAW: u32 = 0x000B;
+/// `WM_DRAWITEM`'s `item_state` bits the button painter cares about.
+pub const ODS_SELECTED: u32 = 0x0001;
+pub const ODS_FOCUS: u32 = 0x0010;
 pub const WS_EX_TOPMOST: u32 = 0x0000_0008;
 pub const WS_EX_APPWINDOW: u32 = 0x0004_0000;
 pub const WS_EX_LAYERED: u32 = 0x0008_0000;
@@ -102,6 +138,7 @@ pub const SW_HIDE: i32 = 0;
 pub const LWA_ALPHA: u32 = 0x0002;
 
 // ---- messages -------------------------------------------------------------
+pub const WM_CREATE: u32 = 0x0001;
 pub const WM_DESTROY: u32 = 0x0002;
 pub const WM_SIZE: u32 = 0x0005;
 pub const WM_CLOSE: u32 = 0x0010;
@@ -110,13 +147,26 @@ pub const WM_ERASEBKGND: u32 = 0x0014;
 pub const WM_GETMINMAXINFO: u32 = 0x0024;
 pub const WM_NCCALCSIZE: u32 = 0x0083;
 pub const WM_NCHITTEST: u32 = 0x0084;
+pub const WM_SETFONT: u32 = 0x0030;
+pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_COMMAND: u32 = 0x0111;
+pub const WM_CTLCOLOREDIT: u32 = 0x0133;
+pub const WM_CTLCOLORSTATIC: u32 = 0x0138;
+pub const WM_DRAWITEM: u32 = 0x002B;
 pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
+pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
 pub const WM_CAPTURECHANGED: u32 = 0x0215;
 pub const MK_LBUTTON: usize = 0x0001;
+pub const WM_RBUTTONDOWN: u32 = 0x0204;
 pub const WM_RBUTTONUP: u32 = 0x0205;
+/// Select-all range for `EM_SETSEL` (`wparam` 0, `lparam` -1).
+pub const EM_SETSEL: u32 = 0x00B1;
+pub const VK_ESCAPE: usize = 0x1B;
+pub const VK_RETURN: usize = 0x0D;
+/// `WM_COMMAND` high word for an edit control whose text changed.
+pub const EN_CHANGE: u16 = 0x0300;
 pub const WM_MOUSEWHEEL: u32 = 0x020A;
 pub const WM_DPICHANGED: u32 = 0x02E0;
 pub const WM_APP: u32 = 0x8000;
@@ -148,8 +198,10 @@ pub const SWP_NOSIZE: u32 = 0x0001;
 pub const SWP_NOMOVE: u32 = 0x0002;
 
 // ---- message box ----------------------------------------------------------
+pub const MB_YESNO: u32 = 0x0004;
 pub const MB_YESNOCANCEL: u32 = 0x0003;
 pub const MB_ICONQUESTION: u32 = 0x0020;
+pub const MB_ICONWARNING: u32 = 0x0030;
 pub const IDCANCEL: i32 = 2;
 pub const IDYES: i32 = 6;
 pub const IDNO: i32 = 7;
@@ -226,6 +278,29 @@ pub const SWP_NOACTIVATE: u32 = 0x0010;
 
 /// Per-monitor-v2 DPI awareness context (Win10 1703+).
 pub const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+
+// ---- TEMPORARY diagnostics (remove before commit) -------------------------
+/// Set while a modal message box is up, so both window procedures can log what
+/// reaches them during that window.
+pub static IN_PROMPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn dbg_log(msg: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("dialog-debug.log")
+    {
+        let _ = writeln!(
+            f,
+            "{:>8.3}s {msg}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64() % 1000.0)
+                .unwrap_or(0.0)
+        );
+    }
+}
 
 /// COLORREF is 0x00BBGGRR.
 pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
@@ -384,6 +459,18 @@ extern "system" {
         prcRect: *const Rect,
     ) -> i32;
     pub fn DestroyMenu(hMenu: Handle) -> i32;
+
+    // ---- dialog: child controls, modality, keyboard navigation ----
+    pub fn SendMessageW(hWnd: Hwnd, msg: u32, wParam: usize, lParam: isize) -> isize;
+    pub fn SetWindowTextW(hWnd: Hwnd, lpString: *const u16) -> i32;
+    pub fn GetWindowTextW(hWnd: Hwnd, lpString: *mut u16, nMaxCount: i32) -> i32;
+    pub fn GetWindowTextLengthW(hWnd: Hwnd) -> i32;
+    pub fn EnableWindow(hWnd: Hwnd, bEnable: i32) -> i32;
+    pub fn SetFocus(hWnd: Hwnd) -> Hwnd;
+    /// Gives the modal loop tab/arrow navigation between the edit controls.
+    pub fn IsDialogMessageW(hDlg: Hwnd, lpMsg: *mut Msg) -> i32;
+    pub fn GetDlgCtrlID(hWnd: Hwnd) -> i32;
+    pub fn ScreenToClient(hWnd: Hwnd, lpPoint: *mut Point) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -420,6 +507,7 @@ extern "system" {
     pub fn Polyline(hdc: Hdc, apt: *const Point, cpt: i32) -> i32;
     pub fn SetTextColor(hdc: Hdc, color: u32) -> u32;
     pub fn SetBkMode(hdc: Hdc, mode: i32) -> i32;
+    pub fn SetBkColor(hdc: Hdc, color: u32) -> u32;
     pub fn CreateFontW(
         cHeight: i32,
         cWidth: i32,
