@@ -241,8 +241,143 @@ outgrows GDI painting.
       layout, JSON export)
 - [ ] Curate floor assignments in the prototype (~113 routers have no floor
       hint in the spreadsheet) and export the reviewed scenario JSON
-- [ ] `pingy-core`: `scenarios.json` schema + loader (snake_case, atomic
-      write, tests) fed by the exported JSON
-- [ ] Widget: scenario picker (cheap, delivers "pick floor → ping my
-      router's LAN gateway"), then node canvas as a custom-paint view
-      (shares Phase 4 toolkit pre-spike outcome)
+- [x] `pingy-core`: `scenarios.json` schema + loader (2026-07-19) —
+      `config/scenarios.rs`. Schema is **the prototype's Export JSON verbatim**
+      (`generated`/`source` provenance + `scenarios[{building, floor, routers,
+      connections}]`), so a curated export drops in with no reshaping. Two
+      shapes the prototype forces and we honor rather than "improve": node
+      positions are *not* exported (localStorage-only — the file is topology
+      only), and connections reference router **names** with a reserved
+      `"device"` endpoint — modelled as a typed `ConnectionEnd` enum that
+      serializes as the bare string (same discipline as `ipc::ErrorKind`).
+      `ScenarioStore` matches the other config stores (exe-relative, lenient
+      read incl. BOM, atomic `.tmp`+rename) with one deliberate difference: a
+      **missing file is not an error** (scenarios are optional and externally
+      curated — no seeding, since inventing buildings beats nothing only in
+      the wrong direction). `Scenario::to_targets()` delivers the plan's "pick
+      floor → ping my router's LAN gateway": LAN address becomes the host,
+      building+floor become tags so the existing chip filter just works,
+      ids de-duplicated for repeated SSIDs, and routers with a blank LAN are
+      **skipped** rather than becoming permanently-DOWN cards.
+      `validate()` reports dangling/duplicate/blank references without ever
+      being fatal (curation happens in a browser with no schema enforcement).
+      **38 tests** — 16 unit + 8 integration against a *real* 26-scenario /
+      207-router export replayed from the prototype's own data
+      (`tests/fixtures/network-map-export.json`), which carries the genuine
+      edge cases: 2 blank-LAN rows, repeated SSIDs inside one floor, and `&`
+      and `/` in building/floor names. Workspace total now **145 tests**
+- [x] Widget: scenario picker + node canvas, **first slice** (2026-07-19) —
+      `bins/pingy-widget/src/map.rs`. A second view (`◈ MAP` toggle in the
+      toolbar) beside the card grid, not a replacement; the picker cycles
+      scenarios. Static canvas by design: grid layout, straight links, no
+      pan/zoom/drag — the slice proves the data path (scenario → probe result
+      → color) end to end, and interaction layers on without reworking it.
+      Reuses `local_host` for the on-link prefix, now cached in `LOCAL_HOST`
+      and refreshed by the existing network-change watcher, so walking to
+      another floor's wifi re-scopes what we can legitimately claim.
+      Same three-state model as the curation page, with precedence that
+      matters: **a probe result always wins (it is evidence); route reasoning
+      can only ever produce `Unknown`, never `Down`, because "I did not look"
+      is not a fault.** 11 unit tests, widget total 24.
+- [x] **Map: shared LAN gateways disambiguated by MAC** (2026-07-19) —
+      `pingy-core/src/util/arp.rs` + the identity gate in `map.rs`. The first
+      slice attributed a probe result by LAN address alone, so `p3dia`
+      (2nd Floor, `192.168.0.1`) rendered green purely because the dev box's
+      *own* gateway at that address answered — a different physical device.
+      Unlike the HTML side this was not fixable with a scope list: the
+      router's LAN genuinely is inside our subnet.
+      `SendARP` (one `iphlpapi` import, hand-rolled FFI like `local_host`,
+      no new deps) resolves the address to a MAC, compared against the
+      inventory's `mac` column via a `Mac` newtype that normalizes every
+      spelling people use. Verified against ground truth: Windows `arp -a`
+      and our FFI both report `A8:42:A1:2F:E4:35` for the gateway, which
+      matches none of the three routers claiming that address.
+      **Rule:** a probe result names an *address*; a node is a *router*, and
+      turning one into the other is an attribution that now has to be earned.
+      MAC match → attribute (note reads "· confirmed"); MAC mismatch →
+      `Unknown`, "another device answers here"; no evidence *and* the address
+      is claimed by more than one router → `Unknown`, "shared address ·
+      unconfirmed"; no evidence but nothing else claims it → attribute, since
+      there is nothing to confuse it with and demanding a MAC would only lose
+      real signal. The gate suppresses a wrongly-attributed `Down` as well as
+      a wrongly-attributed `Up` — if it is not that router, we cannot report
+      it failing any more than we can report it healthy.
+      `ArpTable` is a trait so the mismatch/no-reply/blank-MAC cases are unit
+      tested without hardware. 6 new widget tests (30 total), 6 core tests
+      plus one `#[ignore]`d live gateway smoke test (113 core total).
+- [ ] Map: pan / zoom / node drag + bezier links (`PolyBezier` is one extern
+      away, or evaluate the cubic into the already-bound `Polyline`), and
+      persist node positions — the curation export deliberately omits them
+- [x] Prototype: three-state probe status on nodes + wires (2026-07-19).
+      `probe-status.ps1` writes `status.json`; the page loads it via button or
+      drag-drop and colors node borders, header pips and the bezier edge (an
+      edge takes the state of the router it points at). **`-Scenarios <export>`
+      probes only wired routers** — the wire is the statement "this is a path I
+      care about", so it is also the statement of what to ping, and it cuts a
+      197-address sweep to the handful actually drawn. The wires live in
+      `localStorage`, which no script can read, so the page's own Export JSON is
+      the only way out: wire → export → run with `-Scenarios` → drag back.
+      Unwired routers are omitted from `status.json` entirely and render
+      unstyled, so the file records `scope: wired|inventory` and the page prints
+      "wired only" — otherwise a canvas of uncolored nodes looks like a failed
+      load. Blank-LAN and dangling connection names warn rather than vanish.
+      **Counts are in routers on both sides, never addresses.** They disagreed
+      at first (script 1, page 3) and the gap was not cosmetic: `hosts` is keyed
+      by address, and three routers claim `192.168.0.1`, so wiring one of them
+      lit up the other two — asserting reachability for devices never tested.
+      Fixed by having the export-driven run emit a `routers` list naming exactly
+      what was in scope (`building||floor||name`, since names repeat across
+      floors); the page attributes a result only to those, and tallies through
+      `statusOf` so the number always equals the set of nodes it actually
+      colored. Absent `routers` (inventory scope) means "attribute freely". The link badge names
+      what the wire is *doing* rather than that it merely exists —
+      `CONNECTED` / `UNREACHABLE` / `NOT VERIFIED`, colored to match — because
+      a wired-but-silent router displaying "CONNECTED" reads as reassurance at
+      the exact moment it is wrong. **The three states are
+      the load-bearing part.** "No reply" is not the same claim as "down":
+      every router NATs its own `192.168.x.0/24` behind its WAN uplink, so
+      from any one machine exactly one of those subnets is routable. Measured
+      on the dev box (`192.168.0.105/24`): **1 up, 0 down, 196 unknown** — only
+      the local gateway answers. A two-state map would therefore paint ~206 of
+      207 routers red on *every* machine, which is the diagnosis-FSM failure
+      mode inverted (confidently wrong in the alarming direction) and trains
+      the reader to ignore red. So `unknown` means "outside every local subnet,
+      never probed, no claim made" and renders orange, distinct from a red
+      `down` that we actually have a route to. The WAN column cannot substitute
+      for this: only **8 of 207** rows hold a literal IP, 189 are descriptive
+      text like `DHCP (VLAN 210)`, 10 blank. Caveat: 13 routers share a LAN
+      gateway with another, so those necessarily report identical status —
+      an inventory property, not a probe bug. `status.json` is generated
+      output; don't commit it if `prototypes/` is ever tracked.
+- [x] **Embedding the prototype via WebView2 — evaluated and rejected**
+      (2026-07-19). Recorded here so it isn't re-litigated. The motivating
+      premise was that the Rust port would let the UI "use CSS" — it does not:
+      CSS requires an HTML rendering engine, and no language grants one.
+      Rust has no more access to CSS than C# did, and if styling flexibility
+      were the goal the port moved *away* from it (WPF/XAML styles and control
+      templates are the closest real analogue). Hosting Edge WebView2 was the
+      only way to run the prototype's stylesheet for real, and it loses on
+      three counts: (1) it contradicts port-plan §5 ("pure-Rust GUI >
+      Tauri/webview") and would need an ADR; (2) it buys less than it looks —
+      `network-map.html` has **zero live-status rendering**, it is a topology
+      *curation* tool, so the cards-go-red-as-probes-land layer must be built
+      either way and WebView2 only changes the language it's written in;
+      (3) COM vtable FFI for the async environment/controller handlers, plus
+      `WebView2Loader.dll`, against a toolchain already working around the
+      windows-gnu dlltool gap. **Decision: the prototype stays a standalone
+      browser tool** that exports `scenarios.json`; the widget stays GDI.
+      No ADR needed — this keeps the locked plan rather than deviating.
+- [x] Widget palette re-based on the prototype's `:root` (2026-07-19) — the
+      cheap part of "make the UI look like the prototype", and the part that
+      needed no architecture change. `paint.rs` had drifted into a separate,
+      near-neon dark theme (`#0a0d17` bg, `#00f0ff` accent) while the
+      prototype ran a softer one (`#1a1d24`, `#23d0c8`); that mismatch was
+      most of why the two read as different apps. Constants now name their
+      CSS custom property, with `PANEL`/`BORDER` added and the two hardcoded
+      `rgb(0, 240, 255)` literals in `main.rs` folded into `ACCENT`. Two
+      colors are ours because the prototype draws topology and never status,
+      so it has no green: `GOOD` and `POOR` are pinned to the borrowed
+      palette's saturation/lightness band rather than the old full-blast
+      values. `Tone::Magenta` and `DANGER` converge — the prototype has a
+      single `--bad`. **Layout** (bezier wires, pan/zoom, node cards) is not
+      addressed and remains custom-paint work for the canvas view above.
